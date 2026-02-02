@@ -9,7 +9,7 @@ members = ["client", "server"]
 
 [workspace.dependencies]
 anyhow = "1.0.100"
-bytemuck = { version = "1.24.0", features = ["derive"] }
+bytemuck = { version = "1.25.0", features = ["derive"] }
 clap = { version = "4.5.53", features = ["derive"] }
 crossbeam-channel = "0.5.15"
 crossbeam-utils = "0.8.21"
