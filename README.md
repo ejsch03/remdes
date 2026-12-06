@@ -200,6 +200,6 @@ That's a sharer and a viewer behind routers (NATs) and firewalls of several kind
 - [x] Client/Server window resizing.
   - [x] The server restarts the encoder at the new size; the client letterboxes to keep the aspect ratio.
 - [x] Screen-capturing for Linux (ScreenCast portal + PipeWire, zero-copy DMA-BUF).
-- [ ] Improve atomic ordering.
+- [x] Atomic ordering: each atomic has the ordering its job needs (plain values and counters are `Relaxed`; the screen picker's one-at-a-time flag is taken with Acquire and given back with Release), values read together share one atomic or lock, and viewer input is checked against "control allowed" under the same lock that turning control off lets go of everything with.
 - [ ] Complete documentation.
 - [ ] Migrate to SDL3?

@@ -217,7 +217,8 @@ pub struct Switcher {
     format: Arc<Mutex<Option<String>>>,
     /// Whose sound goes with it.
     scope: SharedScope,
-    /// The desktop's dialog is open.
+    /// The desktop's dialog is open: one at a time (taken with Acquire, given back with
+    /// Release, as a lock is).
     picking: Arc<AtomicBool>,
     /// Whether the user can pick something else once what's shared is gone.
     can_pick: Arc<AtomicBool>,
@@ -238,7 +239,7 @@ impl Switcher {
 
     /// Keeps the capture thread waiting for another pick when what's shared is gone.
     pub fn can_pick(&self) {
-        self.can_pick.store(true, Ordering::SeqCst);
+        self.can_pick.store(true, Ordering::Relaxed);
     }
 
     /// Shares the default screen again once the desktop lets it, on a thread of its own:
@@ -253,11 +254,11 @@ impl Switcher {
                 if switcher.sharing.lock().unwrap().is_some() {
                     return;
                 }
-                if switcher.picking.swap(true, Ordering::SeqCst) {
+                if switcher.picking.swap(true, Ordering::Acquire) {
                     continue;
                 }
                 let source = Source::from_portal(Pick::Default);
-                switcher.picking.store(false, Ordering::SeqCst);
+                switcher.picking.store(false, Ordering::Release);
                 match source {
                     std::result::Result::Ok(source) => {
                         let messages = switcher.messages.lock().unwrap();
@@ -281,7 +282,7 @@ impl Switcher {
     /// Asks the desktop what to share instead, on a thread of its own (the dialog waits
     /// for the user), unless it's asking already.
     pub fn pick(&self, pick: Pick) {
-        if self.picking.swap(true, Ordering::SeqCst) {
+        if self.picking.swap(true, Ordering::Acquire) {
             return;
         }
         let switcher = self.clone();
@@ -296,11 +297,11 @@ impl Switcher {
                 }
                 Err(e) => eprintln!("Still sharing {}: {e:#}", switcher.sharing()),
             }
-            switcher.picking.store(false, Ordering::SeqCst);
+            switcher.picking.store(false, Ordering::Release);
         });
         if let Err(e) = spawned {
             eprintln!("Can't ask what to share: {e}");
-            self.picking.store(false, Ordering::SeqCst);
+            self.picking.store(false, Ordering::Release);
         }
     }
 }
@@ -537,14 +538,14 @@ fn run(
         handled.scope.set(Scope::Nothing);
         capture.borrow_mut().reset();
         // A screen comes back: viewers keep the last picture until it does.
-        if handled.restorable.load(Ordering::SeqCst) {
+        if handled.restorable.load(Ordering::Relaxed) {
             println!("What was shared is gone ({why}): sharing it again");
             handled.restore();
             return;
         }
         // From here on viewers are turned away; those already here are told.
         capture.borrow_mut().stop(GONE);
-        if handled.can_pick.load(Ordering::SeqCst) {
+        if handled.can_pick.load(Ordering::Relaxed) {
             println!("What was shared is gone ({why}): pick something else from the tray icon");
         } else {
             *error.borrow_mut() = Some(why);
@@ -564,7 +565,7 @@ fn run(
             // screen. From here on, no sound that doesn't go with the new one.
             cast.borrow_mut().take();
             handled.scope.set(source.scope);
-            (handled.restorable).store(source.is_restorable(), Ordering::SeqCst);
+            (handled.restorable).store(source.is_restorable(), Ordering::Relaxed);
             capture.borrow_mut().reset();
             println!("Now sharing {}", source.description);
             *handled.sharing.lock().unwrap() = Some(source.description.clone());

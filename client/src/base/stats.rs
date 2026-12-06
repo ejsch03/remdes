@@ -1,33 +1,24 @@
 use crate::*;
-use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Instant,
-};
+use std::time::Instant;
 
-/// Decoding times, recorded by the decoding thread.
+/// Decoding times, recorded by the decoding thread: how many, in all, and the longest.
+/// Under one lock, so that each frame counts with its time in the same second.
 #[derive(Default)]
-pub struct DecodeTimes {
-    count: AtomicU32,
-    total_us: AtomicU64,
-    max_us: AtomicU64,
-}
+pub struct DecodeTimes(Mutex<(u32, Duration, Duration)>);
 
 impl DecodeTimes {
     pub fn record(&self, time: Duration) {
-        let us = time.as_micros() as u64;
-        self.count.fetch_add(1, Relaxed);
-        self.total_us.fetch_add(us, Relaxed);
-        self.max_us.fetch_max(us, Relaxed);
+        let mut times = self.0.lock().unwrap();
+        times.0 += 1;
+        times.1 += time;
+        times.2 = times.2.max(time);
     }
 
     /// Frames decoded, and their total and longest decoding times in microseconds, since
     /// the last call.
     fn take(&self) -> (u32, u64, u64) {
-        (
-            self.count.swap(0, Relaxed),
-            self.total_us.swap(0, Relaxed),
-            self.max_us.swap(0, Relaxed),
-        )
+        let (count, total, max) = std::mem::take(&mut *self.0.lock().unwrap());
+        (count, total.as_micros() as u64, max.as_micros() as u64)
     }
 }
 
@@ -210,5 +201,19 @@ impl Stats {
         }
         println!();
         *self = Self::new(self.shared.clone(), self.decode.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoding_times_add_up_and_start_over() {
+        let times = DecodeTimes::default();
+        times.record(Duration::from_micros(1500));
+        times.record(Duration::from_micros(500));
+        assert_eq!(times.take(), (2, 2000, 1500));
+        assert_eq!(times.take(), (0, 0, 0));
     }
 }

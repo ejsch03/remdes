@@ -522,7 +522,7 @@ impl App {
         let Some(session) = self.session(id) else {
             return Next::Nothing;
         };
-        let (control, admin) = (session.shared.may_control(), session.shared.is_admin());
+        let (control, admin) = session.shared.roles();
         // The mouse and keyboard come back when control goes (the admin lent it, or took it
         // back), and stay with an admin taking control back.
         if (self.had_control && !control) || !(control || admin) {

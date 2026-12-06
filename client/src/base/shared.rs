@@ -8,7 +8,12 @@ use common::{
     roster::Member,
     udp::Udp,
 };
-use std::{collections::HashSet, net::SocketAddr, sync::mpsc::Sender, time::Instant};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{atomic::AtomicU8, mpsc::Sender},
+    time::Instant,
+};
 
 /// Where decoded audio goes, and is played from.
 pub type Sound = Arc<Mutex<AudioBuffer>>;
@@ -31,6 +36,11 @@ impl Wanted {
     }
 }
 
+/// The sharer lets the viewer control it now (see [`Shared::roles`]).
+const CONTROL: u8 = 1;
+/// The viewer is admin.
+const ADMIN: u8 = 2;
+
 /// What the window shares with the threads that receive the stream.
 #[derive(Default)]
 pub struct Shared {
@@ -43,11 +53,9 @@ pub struct Shared {
     prompt: Mutex<Option<CodePrompt>>,
     /// What controls the sharer, if it lets the viewer.
     remote: Mutex<Option<Remote>>,
-    /// Whether the sharer lets the viewer control it now.
-    control: AtomicBool,
-    /// Whether the viewer is admin (while the sharer lets anyone control it), which may take
-    /// control whenever it likes.
-    admin: AtomicBool,
+    /// What the sharer lets the viewer do now ([`CONTROL`], [`ADMIN`]): in one, so that
+    /// they're always as the sharer said them together.
+    roles: AtomicU8,
     /// The admin's latest order, for the sharer (see `common::proto::Order`).
     order: Mutex<Option<Order>>,
     /// Where the sharer is, once the viewer joined.
@@ -213,27 +221,36 @@ impl Shared {
         *self.remote.lock().unwrap() = Some(remote);
     }
 
+    /// Whether the sharer lets the viewer control it now, and whether the viewer is admin
+    /// (while the sharer lets anyone control it), which may take control whenever it likes.
+    pub fn roles(&self) -> (bool, bool) {
+        let roles = self.roles.load(Ordering::Relaxed);
+        let remote = self.remote.lock().unwrap().is_some();
+        (remote && roles & CONTROL != 0, remote && roles & ADMIN != 0)
+    }
+
     /// Whether the sharer lets the viewer control it now.
     pub fn may_control(&self) -> bool {
-        self.control.load(Ordering::Relaxed) && self.remote.lock().unwrap().is_some()
+        self.roles().0
     }
 
     /// Whether the viewer is admin, which may take control whenever it likes.
     pub fn is_admin(&self) -> bool {
-        self.admin.load(Ordering::Relaxed) && self.remote.lock().unwrap().is_some()
+        self.roles().1
     }
 
     /// Whether the viewer may take the mouse and keyboard: it controls the sharer, or it's
     /// admin, and takes control back with them.
     pub fn may_take(&self) -> bool {
-        self.may_control() || self.is_admin()
+        let (control, admin) = self.roles();
+        control || admin
     }
 
     /// Follows what the sharer says: whether the viewer controls it, and whether it's admin.
     /// Returns whether that changed.
     pub fn set_control(&self, control: bool, admin: bool) -> bool {
-        let was_admin = self.admin.swap(admin, Ordering::Relaxed);
-        (self.control.swap(control, Ordering::Relaxed) != control) | (was_admin != admin)
+        let roles = if control { CONTROL } else { 0 } | if admin { ADMIN } else { 0 };
+        self.roles.swap(roles, Ordering::Relaxed) != roles
     }
 
     /// As admin, has the sharer do this.
@@ -423,5 +440,22 @@ mod tests {
             (latency.sharer_ms, latency.network_ms, latency.viewer_ms),
             (1.5, 2.5, 3.0)
         );
+    }
+
+    #[test]
+    fn control_and_admin_change_together() {
+        let shared = Shared::default();
+        let roles = || shared.roles.load(Ordering::Relaxed);
+        assert!(!shared.set_control(false, false));
+        assert!(shared.set_control(true, false));
+        assert_eq!(roles(), CONTROL);
+        assert!(!shared.set_control(true, false));
+        // Both at once: never one without the other in between.
+        assert!(shared.set_control(false, true));
+        assert_eq!(roles(), ADMIN);
+        assert!(shared.set_control(true, true));
+        assert_eq!(roles(), CONTROL | ADMIN);
+        // Neither counts before there's a way to control the sharer.
+        assert_eq!(shared.roles(), (false, false));
     }
 }

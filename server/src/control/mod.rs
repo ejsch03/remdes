@@ -90,6 +90,8 @@ impl Control {
     /// that are watching). Fails if it can't.
     pub fn allow(&self, on: bool) -> Result<()> {
         if !on {
+            // Before letting go, which takes the injector: input that holds it sees this
+            // once it's let go of (see `act`).
             self.allowed.store(false, Ordering::Relaxed);
             self.release_all();
             #[cfg(target_os = "linux")]
@@ -127,11 +129,12 @@ impl Control {
     /// Does what a viewer that may control the computer did, if control is allowed. Its
     /// game controllers are its own, by `session`.
     pub fn act(&self, session: u64, viewer: &Arc<Viewer>, action: Action) {
-        if !self.is_allowed() {
-            return;
-        }
+        // Allowed as of holding the injector: once `allow(false)` let go of everything,
+        // nothing gets pressed again.
         #[cfg(target_os = "linux")]
-        if let Some(injector) = self.injector.lock().unwrap().as_mut() {
+        if let Some(injector) = self.injector.lock().unwrap().as_mut()
+            && self.is_allowed()
+        {
             let done = match action {
                 Action::Pad(slot, pad) => {
                     let tell = || -> pad::Tell {
