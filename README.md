@@ -149,6 +149,9 @@ Needs rustup's `x86_64-pc-windows-gnu` target, MinGW-w64, CMake, make and curl (
 - `client.exe` is a windowed program: started from a terminal, it prints there; started from Explorer or a shortcut, errors show in the window (or a message box, if it can't open one). Give it the sharer's address in a shortcut's target, e.g. `client.exe --ru 203.0.113.5`.
 - `server.exe` is self-contained too, with libopus (Opus 1.6.1, built the first time) and the C runtime linked in; it only needs the NVIDIA driver.
 
+## Measuring
+`scripts/measure.sh` runs the server and a viewer beside it on the sharing computer, a few times over, and sums up what they say: how far ahead of the finished frame frames start going out (against `--whole-frames`), encode times with and without `--warm-gpu` (with nvidia-smi's clocks alongside), and how long after the swap the viewer's pictures reach the screen, windowed and full screen. It takes about 3 minutes; run it in the desktop session, with no other server running.
+
 ## Testing the client on its own
 The replay example stands in for the server: it streams a recorded HEVC file to the client over the same protocol, optionally dropping packets. Record a file with `server --dump`, or encode one on any NVIDIA GPU with the server's settings:
 ```sh
