@@ -349,8 +349,9 @@ impl Sender {
         };
         let (simulate_loss, rng, link) = (self.simulate_loss, &mut self.rng, &mut self.link);
         let (viewer, buf) = (&self.viewer, &mut self.datagram);
-        let (mut data_bytes, mut recovery_bytes) = (0, 0);
+        let (mut data_bytes, mut recovery_bytes, mut datagrams) = (0, 0, 0);
         let sent = self.packetizer.send(frame, header, fec, |packet| {
+            datagrams += 1;
             let datagram = viewer.seal(packet, buf);
             let is_recovery = PacketHeader::read(packet).is_some_and(|h| h.index >= h.count);
             *(if is_recovery {
@@ -372,10 +373,11 @@ impl Sender {
         if let Err(e) = sent {
             self.stats.send_error(&e);
         }
+        self.viewer.sent(datagrams);
         self.video_bytes += frame.len();
         self.sent_bytes += data_bytes + recovery_bytes;
         self.stats.fec_bytes += recovery_bytes;
-        self.stats.loss = loss;
+        self.stats.loss = loss.loss;
         if let Some(rate) = &self.rate {
             self.stats.queue_us = rate.queue_us();
             self.stats.lowered_bitrate = (rate.bitrate() < self.bitrate).then(|| rate.bitrate());

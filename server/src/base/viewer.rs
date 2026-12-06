@@ -20,8 +20,8 @@ struct State {
     addr: SocketAddr,
     /// When the last one came.
     heard: Instant,
-    /// The packet loss it reports, smoothed, as a fraction.
-    loss: f32,
+    /// What its reports tell of the packet loss.
+    loss: LossEstimate,
     /// Reports congestion control hasn't seen yet.
     feedback: Feedback,
     needs: Needs,
@@ -130,7 +130,7 @@ impl Viewer {
             state: Mutex::new(State {
                 addr,
                 heard: Instant::now(),
-                loss: 0.0,
+                loss: LossEstimate::default(),
                 feedback: Feedback::default(),
                 needs: Needs::default(),
                 wishes: None,
@@ -155,9 +155,14 @@ impl Viewer {
         self.state.lock().unwrap().heard.elapsed()
     }
 
-    /// The packet loss it reports, as a fraction.
-    pub fn loss(&self) -> f32 {
+    /// What its reports tell of the packet loss.
+    pub fn loss(&self) -> LossEstimate {
         self.state.lock().unwrap().loss
+    }
+
+    /// `count` more datagrams of the stream went to it.
+    pub fn sent(&self, count: usize) {
+        self.state.lock().unwrap().loss.sent(count);
     }
 
     /// What it wants to get, once it has said so.
@@ -179,9 +184,9 @@ impl Viewer {
             state.addr = from;
         }
         state.heard = now;
-        if let Some(loss) = report.loss {
-            state.loss = smooth_loss(state.loss, loss);
-            state.feedback.loss = Some(loss);
+        state.loss.report(report);
+        if report.loss.is_some() {
+            state.feedback.loss = report.loss;
         }
         if report.congestion.is_some() {
             state.feedback.congestion = report.congestion;
@@ -417,6 +422,6 @@ mod tests {
         assert!(feedback.congestion.is_some());
         let feedback = viewer.take_feedback();
         assert!(feedback.loss.is_none() && feedback.congestion.is_none());
-        assert_eq!(viewer.loss(), 0.02);
+        assert_eq!(viewer.loss().loss, 0.02);
     }
 }

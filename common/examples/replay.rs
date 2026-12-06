@@ -35,7 +35,7 @@ struct Watching {
     stream: Sealer,
     reports: Opener,
     heard: Instant,
-    loss: f32,
+    loss: LossEstimate,
     /// The file starts over, for the viewer to see all of the picture.
     restart: bool,
     /// The frame it last did with, and when.
@@ -45,9 +45,7 @@ struct Watching {
 impl Watching {
     fn report(&mut self, report: &Report) {
         self.heard = Instant::now();
-        if let Some(loss) = report.loss {
-            self.loss = smooth_loss(self.loss, loss);
-        }
+        self.loss.report(report);
         // A recording can't be encoded anew to repair a loss.
         let wanted = report.keyframe || report.lost.is_some();
         let on_its_way = self.restarted.is_some_and(|(id, at)| {
@@ -174,7 +172,7 @@ fn receive(udp: &Udp, watching: &Mutex<Option<Watching>>) {
                     stream,
                     reports,
                     heard: Instant::now(),
-                    loss: 0.0,
+                    loss: LossEstimate::default(),
                     restart: true,
                     restarted: None,
                 });
@@ -251,17 +249,20 @@ fn stream(
             None => Fec::Adaptive(watching.loss),
         };
         // Send errors are ignored, like any other loss.
+        let mut datagrams = 0;
         let sent = packetizer.send(&data[range.clone()], header, fec, |d| {
+            datagrams += 1;
             if !rng.chance(loss) {
                 udp.send_to(watching.stream.seal(d, &mut datagram), watching.viewer)?;
             }
             std::result::Result::Ok(())
         });
+        watching.loss.sent(datagrams);
         data_sent += range.len().div_ceil(MAX_PAYLOAD);
         recovery_sent += sent.unwrap_or(0);
         if since.elapsed() >= 2 * SECOND {
             let overhead = recovery_sent as f64 / data_sent.max(1) as f64 * 100.0;
-            let reported = watching.loss * 100.0;
+            let reported = watching.loss.loss * 100.0;
             println!("FEC overhead {overhead:4.1}%  (viewer reports {reported:.2}% loss)");
             (since, data_sent, recovery_sent) = (Instant::now(), 0, 0);
         }

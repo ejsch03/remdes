@@ -214,7 +214,9 @@ impl Report {
         }
         if let Some(loss) = self.loss {
             wire.flags |= Self::LOSS;
-            wire.loss = (loss.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+            let units = (loss.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+            // However little, it isn't none: the sharer counts on a clean network to be.
+            wire.loss = if loss > 0.0 { units.max(1) } else { units };
         }
         if let Some(congestion) = self.congestion {
             wire.flags |= Self::CONGESTION;
@@ -366,6 +368,44 @@ pub fn smooth_loss(estimate: f32, report: f32) -> f32 {
         report
     } else {
         estimate + (report - estimate) * 0.2
+    }
+}
+
+/// What the sharer knows of the packet loss on the way to a viewer, from its reports: what
+/// error correction is sized to (see [`adaptive_recovery`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LossEstimate {
+    /// The loss reported, smoothed (see [`smooth_loss`]), as a fraction.
+    pub loss: f32,
+    /// Datagrams in a row that arrived, as far as the reports tell.
+    pub clean: u64,
+    /// Datagrams sent since the last report of the loss: the next one tells of them, give
+    /// or take the few still on their way.
+    unjudged: u64,
+}
+
+impl LossEstimate {
+    /// `count` more datagrams went to the viewer.
+    pub fn sent(&mut self, count: usize) {
+        self.unjudged = self.unjudged.saturating_add(count as u64);
+    }
+
+    /// Takes what a report from the viewer tells of the loss.
+    pub fn report(&mut self, report: &Report) {
+        if let Some(loss) = report.loss {
+            self.loss = smooth_loss(self.loss, loss);
+            let judged = mem::take(&mut self.unjudged);
+            self.clean = match loss > 0.0 {
+                true => 0,
+                false => self.clean.saturating_add(judged),
+            };
+        }
+        // A frame lost for good was datagrams lost. Every report says so until it's
+        // repaired, sooner than the next loss report, and a loss report that gets lost
+        // is never told again.
+        if report.lost.is_some() {
+            (self.clean, self.unjudged) = (0, 0);
+        }
     }
 }
 
@@ -561,9 +601,8 @@ impl PacketHeader {
 pub enum Fec {
     /// A fixed fraction of each frame's datagrams (0.2 = 20%); 0 disables it.
     Fixed(f32),
-    /// Just enough for the packet loss the viewer measures (a fraction): see
-    /// [`adaptive_recovery`].
-    Adaptive(f32),
+    /// Just enough for the packet loss the viewer measures: see [`adaptive_recovery`].
+    Adaptive(LossEstimate),
 }
 
 impl Fec {
@@ -571,13 +610,19 @@ impl Fec {
     pub fn recovery(self, count: usize) -> usize {
         match self {
             Self::Fixed(fec) => recovery_count(count, fec),
-            Self::Adaptive(loss) => adaptive_recovery(count, loss),
+            Self::Adaptive(estimate) => adaptive_recovery(count, estimate.loss, estimate.clean),
         }
     }
 }
 
 /// The chance of losing a frame that [`adaptive_recovery`] aims to stay under.
 const FRAME_LOSS_TARGET: f64 = 0.001;
+
+/// The packet loss that `clean` datagrams in a row arriving put a bound on: were it any
+/// higher, a run that long would come less than once in 20 times (the "rule of three").
+fn loss_bound(clean: u64) -> f64 {
+    (3.0 / clean as f64).min(1.0)
+}
 
 /// Caps `recovery` to what the header (16-bit indices) and the codec support.
 fn fit_recovery(count: usize, recovery: usize) -> usize {
@@ -612,13 +657,21 @@ fn more_lost_than(n: usize, k: usize, p: f64) -> f64 {
 }
 
 /// The fewest recovery datagrams that keep the chance of losing a frame of `count`
-/// datagrams under one in a thousand at packet loss `loss`. Always at least one, so
-/// the odd loss on a clean network costs nothing, and at most half of `count`.
-pub fn adaptive_recovery(count: usize, loss: f32) -> usize {
+/// datagrams under one in a thousand at packet loss `loss`, and at most half of `count`.
+///
+/// At least one, so the odd loss on a clean network costs nothing, until the network has
+/// shown it can do without: `clean` datagrams in a row arrived, enough to make it unlikely
+/// that a frame with none would be lost more often than that, and `loss` has come down as
+/// far (it falls slowly after a loss). Bigger frames take longer runs. The first loss after
+/// that costs a repair, a round trip, and brings the recovery back.
+pub fn adaptive_recovery(count: usize, loss: f32, clean: u64) -> usize {
     if count == 0 {
         return 0;
     }
     let p = f64::from(loss).clamp(0.0, 0.5);
+    if more_lost_than(count, 0, p.max(loss_bound(clean))) <= FRAME_LOSS_TARGET {
+        return 0;
+    }
     let enough = |recovery| more_lost_than(count + recovery, recovery, p) <= FRAME_LOSS_TARGET;
     // The fewest that are enough, if any up to `max` are. Each one more helps, so halving
     // the range finds it.
@@ -1177,21 +1230,95 @@ mod tests {
 
     #[test]
     fn adaptive_recovery_follows_loss() {
-        // A clean network still gets one recovery datagram per frame.
-        assert_eq!(adaptive_recovery(35, 0.0), 1);
-        assert_eq!(adaptive_recovery(1, 0.0), 1);
-        // More loss, more recovery; never more than half the frame.
+        // A network that hasn't shown it's clean still gets one recovery datagram per frame.
+        assert_eq!(adaptive_recovery(35, 0.0, 0), 1);
+        assert_eq!(adaptive_recovery(1, 0.0, 0), 1);
+        // More loss, more recovery; never more than half the frame. A clean run before
+        // the loss doesn't matter.
         let counts: Vec<usize> = [0.003, 0.02, 0.05, 0.3]
             .iter()
-            .map(|&loss| adaptive_recovery(35, loss))
+            .map(|&loss| adaptive_recovery(35, loss, u64::MAX))
             .collect();
         assert!(counts.windows(2).all(|w| w[0] < w[1]), "{counts:?}");
-        assert_eq!(adaptive_recovery(35, 1.0), 17);
+        assert_eq!(adaptive_recovery(35, 1.0, 0), 17);
         // Each choice is the smallest that keeps frame loss under the target.
         for (&loss, &k) in [0.003, 0.02, 0.05].iter().zip(&counts) {
             assert!(more_lost_than(35 + k, k, loss) <= FRAME_LOSS_TARGET);
             assert!(k == 1 || more_lost_than(35 + k - 1, k - 1, loss) > FRAME_LOSS_TARGET);
         }
+    }
+
+    #[test]
+    fn a_clean_network_goes_without_recovery() {
+        // Once enough datagrams in a row arrived for the frame's size: 10 datagrams take
+        // some 30 000, 38 some 114 000.
+        assert_eq!(adaptive_recovery(10, 0.0, 29_000), 1);
+        assert_eq!(adaptive_recovery(10, 0.0, 31_000), 0);
+        assert_eq!(adaptive_recovery(38, 0.0, 31_000), 1);
+        assert_eq!(adaptive_recovery(38, 0.0, 110_000), 1);
+        assert_eq!(adaptive_recovery(38, 0.0, 120_000), 0);
+        assert_eq!(adaptive_recovery(1, 0.0, 3_100), 0);
+        // Not while the loss reported before is still coming down.
+        assert_eq!(adaptive_recovery(10, 0.001, u64::MAX), 1);
+        assert_eq!(adaptive_recovery(10, 0.000_05, u64::MAX), 0);
+        // The frame is lost no more often than the target, if the loss is at the bound.
+        for count in [1, 10, 38, 200] {
+            let clean = (1..u64::MAX)
+                .find(|&clean| adaptive_recovery(count, 0.0, clean * 1000) == 0)
+                .unwrap()
+                * 1000;
+            assert!(more_lost_than(count, 0, 3.0 / clean as f64) <= FRAME_LOSS_TARGET);
+            assert_eq!(adaptive_recovery(count, 0.0, clean - 1000), 1, "{count}");
+        }
+        // Nothing to protect.
+        assert_eq!(adaptive_recovery(0, 0.3, 0), 0);
+    }
+
+    #[test]
+    fn clean_runs_count_what_reports_say_arrived() {
+        let mut estimate = LossEstimate::default();
+        let report = |loss: Option<f32>, lost: Option<Lost>| Report {
+            loss,
+            lost,
+            ..Default::default()
+        };
+        // Datagrams count once a loss report tells of them.
+        estimate.sent(1000);
+        estimate.report(&report(None, None));
+        assert_eq!(estimate.clean, 0);
+        estimate.report(&report(Some(0.0), None));
+        assert_eq!(estimate.clean, 1000);
+        estimate.sent(500);
+        estimate.report(&report(Some(0.0), None));
+        assert_eq!(estimate.clean, 1500);
+        // Loss starts the run over, and counts at once.
+        estimate.sent(500);
+        estimate.report(&report(Some(0.002), None));
+        assert_eq!((estimate.clean, estimate.loss), (0, 0.002));
+        estimate.sent(700);
+        estimate.report(&report(Some(0.0), None));
+        assert_eq!(estimate.clean, 700);
+        assert!(estimate.loss < 0.002);
+        // So does a frame lost for good, which every report tells, and what was sent
+        // before it doesn't count.
+        estimate.sent(300);
+        estimate.report(&report(None, Some((5, 5))));
+        assert_eq!(estimate.clean, 0);
+        estimate.sent(200);
+        estimate.report(&report(Some(0.0), Some((5, 5))));
+        assert_eq!(estimate.clean, 0);
+        estimate.sent(400);
+        estimate.report(&report(Some(0.0), None));
+        assert_eq!(estimate.clean, 400);
+        // Error correction follows.
+        let recovery = |estimate| Fec::Adaptive(estimate).recovery(10);
+        assert_eq!(recovery(estimate), 1);
+        estimate.sent(40_000);
+        estimate.loss = 0.0;
+        estimate.report(&report(Some(0.0), None));
+        assert_eq!(recovery(estimate), 0);
+        estimate.report(&report(Some(0.0), Some((9, 9))));
+        assert_eq!(recovery(estimate), 1);
     }
 
     #[test]
@@ -1343,6 +1470,12 @@ mod tests {
             say(&mut report);
             assert_eq!(Report::read(&report.to_bytes()), Some(report));
         }
+        // Loss too little to tell is still some.
+        let little = Report {
+            loss: Some(1e-6),
+            ..Default::default()
+        };
+        assert_eq!(Report::read(&little.to_bytes()).unwrap().loss, Some(1e-4));
         // Read from anywhere in a buffer; nothing of another size is taken for one.
         let mut buf = [0; REPORT_LEN + 1];
         buf[1..].copy_from_slice(&full.to_bytes());
@@ -1447,10 +1580,14 @@ mod tests {
 
     #[test]
     fn adaptive_frames_survive_their_planned_loss() {
-        let (frame, ds) = datagrams_with(0, 40_000, Fec::Adaptive(0.05));
+        let estimate = LossEstimate {
+            loss: 0.05,
+            ..Default::default()
+        };
+        let (frame, ds) = datagrams_with(0, 40_000, Fec::Adaptive(estimate));
         let count = 40_000usize.div_ceil(MAX_PAYLOAD);
         let recovery = ds.len() - count;
-        assert_eq!(recovery, adaptive_recovery(count, 0.05));
+        assert_eq!(recovery, adaptive_recovery(count, 0.05, 0));
         let kept = ds.iter().skip(recovery);
         assert_eq!(
             feed(&mut Reassembler::default(), kept),

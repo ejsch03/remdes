@@ -172,7 +172,8 @@ pub struct Config {
 
     /// Forward error correction: recovery packets added to each frame, so losing up to
     /// that many of its packets costs nothing. "auto" sizes them to the packet loss the
-    /// viewer reports; a number is a fixed percentage of each frame's packets (0 disables).
+    /// viewer reports, down to none once the network has stayed clean long enough to go
+    /// without; a number is a fixed percentage of each frame's packets (0 disables).
     #[arg(long, default_value = "auto", value_parser = parse_fec)]
     fec: FecSetting,
 
