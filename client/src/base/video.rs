@@ -260,7 +260,9 @@ impl Kept {
         gl: &glow::Context,
         scaled: bool,
     ) -> Option<glow::NativeFramebuffer> {
-        if !scaled || self.failed || (self.draws == 0 && !self.again) {
+        // (A framebuffer of no size can't be complete: there's nothing to keep then.)
+        let empty = self.size.0 <= 0 || self.size.1 <= 0;
+        if !scaled || empty || self.failed || (self.draws == 0 && !self.again) {
             return None;
         }
         unsafe {

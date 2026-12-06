@@ -88,6 +88,9 @@ pub struct Report {
     /// The sharer stops predicting from them (reference frame invalidation), or sends a
     /// keyframe if it can't.
     pub lost: Option<Lost>,
+    /// All of `lost` only looks lost: it may still come whole (datagrams that overtook
+    /// others look like that), so it doesn't tell that datagrams were lost.
+    pub looks_lost: bool,
     /// The packet loss measured since the last report that had one, as a fraction. The
     /// sharer sizes its error correction to it.
     pub loss: Option<f32>,
@@ -184,6 +187,7 @@ impl Report {
     const CONGESTION: u16 = 1 << 5;
     const AUDIO: u16 = 1 << 6;
     const FULL_COLOR: u16 = 1 << 7;
+    const LOOKS_LOST: u16 = 1 << 8;
 
     pub fn to_bytes(&self) -> [u8; REPORT_LEN] {
         let Wishes { audio, quality } = self.wishes;
@@ -204,6 +208,7 @@ impl Report {
             (self.keyframe, Self::KEYFRAME),
             (audio, Self::AUDIO),
             (quality.full_color, Self::FULL_COLOR),
+            (self.looks_lost, Self::LOOKS_LOST),
         ] {
             if is {
                 wire.flags |= flag;
@@ -239,6 +244,7 @@ impl Report {
             keyframe: has(Self::KEYFRAME),
             newest: has(Self::NEWEST).then_some(wire.newest),
             lost: has(Self::LOST).then_some((wire.lost_first, wire.lost_last)),
+            looks_lost: has(Self::LOOKS_LOST),
             loss: has(Self::LOSS).then(|| f32::from(wire.loss.min(10_000)) / 10_000.0),
             congestion: has(Self::CONGESTION).then_some(Congestion {
                 queue_us: wire.queue_us,
@@ -407,8 +413,8 @@ impl LossEstimate {
         }
         // A frame lost for good was datagrams lost. Every report says so until it's
         // repaired, sooner than the next loss report, and a loss report that gets lost
-        // is never told again.
-        if report.lost.is_some() {
+        // is never told again. (One that only looks lost may be whole yet.)
+        if report.lost.is_some() && !report.looks_lost {
             (self.clean, self.unjudged) = (0, 0);
         }
     }
@@ -1694,6 +1700,12 @@ mod tests {
         estimate.sent(400);
         estimate.report(&report(Some(0.0), None));
         assert_eq!(estimate.clean, 400);
+        // A frame that only looks lost doesn't: it may come whole, overtaken.
+        estimate.report(&Report {
+            looks_lost: true,
+            ..report(None, Some((6, 6)))
+        });
+        assert_eq!(estimate.clean, 400);
         // Error correction follows.
         let recovery = |estimate| Fec::Adaptive(estimate).recovery(10);
         assert_eq!(recovery(estimate), 1);
@@ -1790,6 +1802,7 @@ mod tests {
             keyframe: true,
             newest: Some(u32::MAX),
             lost: Some((7, 0)),
+            looks_lost: true,
             loss: Some(0.0234),
             congestion: Some(Congestion {
                 queue_us: 12_345,
@@ -1816,12 +1829,13 @@ mod tests {
         let loss = full.loss;
         assert_eq!(Report { loss, ..back }, full);
         // Nothing to say, and each thing by itself: a zero isn't nothing.
-        let each: [fn(&mut Report); 16] = [
+        let each: [fn(&mut Report); 17] = [
             |_| {},
             |r| r.leaving = true,
             |r| r.keyframe = true,
             |r| r.newest = Some(0),
             |r| r.lost = Some((0, 0)),
+            |r| r.looks_lost = true,
             |r| r.loss = Some(0.0),
             |r| r.congestion = Some(Congestion::default()),
             |r| r.wishes.audio = false,

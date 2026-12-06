@@ -464,6 +464,7 @@ impl Receive<'_> {
                 keyframe: need_keyframe,
                 newest: reassembler.newest(),
                 lost: merge_lost(damage.lost(), doubtful),
+                looks_lost: damage.lost().is_none() && doubtful.is_some(),
                 wishes,
                 order,
                 cursor: self.shared.newest_pointer_shape(),
@@ -902,7 +903,8 @@ mod tests {
             sharing.frame(2, 1, true);
             let start = Instant::now();
             let report = sharing.report(SECOND).unwrap();
-            assert_eq!(report.lost, Some((1, 1)));
+            // Given up, as a later frame is complete: lost for good.
+            assert_eq!((report.lost, report.looks_lost), (Some((1, 1)), false));
             assert!(start.elapsed() < Duration::from_millis(30));
             // And soon again, in case that one got lost.
             let first = Instant::now();
@@ -946,8 +948,11 @@ mod tests {
             rest.iter().for_each(|packet| sharing.send(packet));
             sharing.send(&third[0]);
             let start = Instant::now();
-            let report = sharing.report(SECOND).unwrap();
-            assert_eq!(report.lost, Some((1, 1)));
+            // (Frame 1's datagrams may have brought a report on their own, before.)
+            let report = std::iter::from_fn(|| sharing.report(SECOND))
+                .find(|report| report.lost.is_some())
+                .unwrap();
+            assert_eq!((report.lost, report.looks_lost), (Some((1, 1)), true));
             assert!(start.elapsed() < Duration::from_millis(30));
             // The last datagram was only late: frame 1 is whole after all.
             sharing.send(last);
