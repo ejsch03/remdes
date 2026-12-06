@@ -402,6 +402,8 @@ impl Receive<'_> {
         let mut need_keyframe = true;
         // Lost frames, until the sharer stops predicting from them.
         let mut damage = Damage::default();
+        // The newest frame that looked lost, and was told as such.
+        let mut doubted: Option<u32> = None;
         let mut damaged_since: Option<Instant> = None;
         // Arrival times count from here.
         let epoch = Instant::now();
@@ -447,10 +449,21 @@ impl Receive<'_> {
             urgent |= order != ordered;
             ordered = order;
 
+            // Frames that look lost go as lost at once, before they're given up, so the
+            // repair comes sooner. Nothing waits for them to be repaired: they may still
+            // come whole (then the sharer repaired what it needn't have).
+            let doubtful = reassembler.doubtful().filter(|_| !need_keyframe);
+            if let Some((_, last)) = doubtful
+                && doubted.is_none_or(|doubted| is_newer(last, doubted))
+            {
+                doubted = Some(last);
+                urgent = true;
+            }
+
             let mut report = Report {
                 keyframe: need_keyframe,
                 newest: reassembler.newest(),
-                lost: damage.lost(),
+                lost: merge_lost(damage.lost(), doubtful),
                 wishes,
                 order,
                 cursor: self.shared.newest_pointer_shape(),
@@ -709,6 +722,14 @@ mod tests {
 
         /// Sends a frame of junk, in one packet, which may not arrive.
         fn frame(&self, frame_id: u32, depth: u8, arrives: bool) {
+            if arrives {
+                let packets = Self::packets(frame_id, depth, 100);
+                packets.iter().for_each(|packet| self.send(packet));
+            }
+        }
+
+        /// The packets of a frame of `len` bytes of junk.
+        fn packets(frame_id: u32, depth: u8, len: usize) -> Vec<Vec<u8>> {
             let header = PacketHeader {
                 frame_id,
                 kind: KIND_VIDEO,
@@ -716,15 +737,13 @@ mod tests {
                 ..Default::default()
             };
             let mut packets = Vec::new();
-            let frame = [frame_id as u8; 100];
+            let frame = vec![frame_id as u8; len];
             let sent = Packetizer::default().send(&frame, header, Fec::Fixed(0.0), |packet| {
                 packets.push(packet.to_vec());
                 std::result::Result::Ok(())
             });
             sent.unwrap();
-            if arrives {
-                packets.iter().for_each(|packet| self.send(packet));
-            }
+            packets
         }
     }
 
@@ -897,6 +916,47 @@ mod tests {
                 }
             }
             assert!(again.is_some(), "no report again within 20 ms");
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn frames_that_look_lost_are_told_before_they_are_given_up() {
+        let (mut sharing, udp, link) = meet();
+        let (frames, queued) = sync_channel(20);
+        let receive = Receive {
+            udp: Arc::new(udp),
+            opener: link.stream,
+            reports: link.reports,
+            session: 0,
+            events: None,
+            shared: Arc::default(),
+            audio: None,
+            frames,
+            stats: Stats::new(Arc::default(), Arc::default()),
+        };
+        let (stop, failed) = (AtomicBool::new(false), AtomicBool::new(false));
+        thread::scope(|s| {
+            s.spawn(|| receive.run(&stop, &failed));
+            sharing.frame(0, 0, true);
+            while sharing.report(Duration::from_millis(100)).is_some() {}
+            // Frame 1 but its last datagram, then the first of frame 2, which went after.
+            let (second, third) = (Sharing::packets(1, 1, 3000), Sharing::packets(2, 1, 3000));
+            let (last, rest) = second.split_last().unwrap();
+            rest.iter().for_each(|packet| sharing.send(packet));
+            sharing.send(&third[0]);
+            let start = Instant::now();
+            let report = sharing.report(SECOND).unwrap();
+            assert_eq!(report.lost, Some((1, 1)));
+            assert!(start.elapsed() < Duration::from_millis(30));
+            // The last datagram was only late: frame 1 is whole after all.
+            sharing.send(last);
+            let start = Instant::now();
+            while sharing.report(SECOND).unwrap().lost.is_some() {
+                assert!(start.elapsed() < Duration::from_millis(200));
+            }
+            let shown: Vec<_> = queued.try_iter().map(|f| (f.data[0], f.show)).collect();
+            assert_eq!(shown, [(0, true), (1, true)]);
             stop.store(true, Ordering::Relaxed);
         });
     }

@@ -84,8 +84,9 @@ pub struct Report {
     pub keyframe: bool,
     /// The newest frame that's complete, or was given up.
     pub newest: Option<u32>,
-    /// Frames lost and not repaired yet. The sharer stops predicting from them (reference
-    /// frame invalidation), or sends a keyframe if it can't.
+    /// Frames lost and not repaired yet, or that look lost (see [`Reassembler::doubtful`]).
+    /// The sharer stops predicting from them (reference frame invalidation), or sends a
+    /// keyframe if it can't.
     pub lost: Option<Lost>,
     /// The packet loss measured since the last report that had one, as a fraction. The
     /// sharer sizes its error correction to it.
@@ -1132,6 +1133,23 @@ impl Rebuild {
         Some(())
     }
 
+    /// Whether it can't be rebuilt anymore if its datagrams arrive in the order they were
+    /// sent: more are missing before the last one that came than it has recovery datagrams.
+    fn is_hopeless(&self) -> bool {
+        let Some(count) = self.count() else {
+            return false;
+        };
+        let last = match self.recovery_arrived.iter().rposition(|&arrived| arrived) {
+            Some(i) => count + i,
+            None => match self.data_arrived.iter().rposition(|&arrived| arrived) {
+                Some(index) => index,
+                None => return false,
+            },
+        };
+        let missing = last + 1 - (self.data_count + self.recovery_count);
+        missing > usize::from(self.header.recovery)
+    }
+
     /// How long the frame is, once it's complete: up to its end mark.
     fn len(&self) -> Option<usize> {
         let start = (self.count()? - 1) * MAX_PAYLOAD;
@@ -1265,6 +1283,22 @@ impl Reassembler {
         self.settled
     }
 
+    /// Frames that look lost, though they aren't given up yet: those after the last one
+    /// returned that aren't complete, while datagrams of a newer one came (theirs went
+    /// first, so the rest of theirs is likely lost), and the newest if it can't be rebuilt
+    /// from what's still to come. Datagrams that overtook others make this wrong now and
+    /// then.
+    pub fn doubtful(&self) -> Option<Lost> {
+        let (last, newest) = (self.last?, self.frames.back()?);
+        let id = newest.header.frame_id;
+        let end = match newest.is_hopeless() {
+            true => id,
+            false => id.wrapping_sub(1),
+        };
+        let first = last.wrapping_add(1);
+        (end == first || is_newer(end, first)).then_some((first, end))
+    }
+
     /// The share of datagrams lost since the last call, if any frames were counted.
     pub fn take_loss(&mut self) -> Option<f32> {
         let (sent, arrived) = (mem::take(&mut self.sent), mem::take(&mut self.arrived));
@@ -1275,6 +1309,63 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_look_lost_once_newer_ones_come() {
+        let (_, first) = datagrams(0, 3000, 0.0);
+        let (_, second) = datagrams(1, 3000, 0.0);
+        let (_, third) = datagrams(2, 3000, 0.0);
+        let mut reassembler = Reassembler::default();
+        for datagram in &first {
+            reassembler.push(datagram);
+        }
+        assert_eq!(reassembler.newest(), Some(0));
+        assert_eq!(reassembler.doubtful(), None);
+        // Frame 1 without its last datagram: it may still come...
+        for datagram in &second[..second.len() - 1] {
+            assert!(reassembler.push(datagram).is_none());
+        }
+        assert_eq!(reassembler.doubtful(), None);
+        // ...until frame 2 starts coming, whose datagrams went after it.
+        assert!(reassembler.push(&third[0]).is_none());
+        assert_eq!(reassembler.doubtful(), Some((1, 1)));
+        // It came after all, late: it's complete, and nothing looks lost.
+        let late = reassembler
+            .push(&second[second.len() - 1])
+            .map(|f| f.header.frame_id);
+        assert_eq!(late, Some(1));
+        assert_eq!(reassembler.doubtful(), None);
+
+        // A frame none of which came looks lost too.
+        let (_, fifth) = datagrams(4, 3000, 0.0);
+        for datagram in &third[1..] {
+            reassembler.push(datagram);
+        }
+        assert!(reassembler.push(&fifth[0]).is_none());
+        assert_eq!(reassembler.doubtful(), Some((3, 3)));
+    }
+
+    #[test]
+    fn a_frame_looks_lost_once_it_misses_more_than_it_can_rebuild() {
+        let mut reassembler = Reassembler::default();
+        let (_, first) = datagrams(0, 100, 0.0);
+        reassembler.push(&first[0]);
+        // Five data datagrams and two recovery datagrams.
+        let (_, frame) = datagrams(1, 5 * MAX_PAYLOAD - 10, 0.4);
+        assert_eq!(frame.len(), 7);
+        // Two missing are as many as can be rebuilt...
+        for i in [0, 3, 4] {
+            assert!(reassembler.push(&frame[i]).is_none());
+        }
+        assert_eq!(reassembler.doubtful(), None);
+        // ...a third is one too many, before any later frame comes.
+        assert!(reassembler.push(&frame[6]).is_none());
+        assert_eq!(reassembler.doubtful(), Some((1, 1)));
+        // (Those it missed may still come.)
+        let complete = reassembler.push(&frame[1]).map(|f| f.header.frame_id);
+        assert_eq!(complete, Some(1));
+        assert_eq!(reassembler.doubtful(), None);
+    }
 
     /// Packetizes a frame of `len` bytes whose content depends on `id`.
     fn datagrams(id: u32, len: usize, fec: f32) -> (Vec<u8>, Vec<Vec<u8>>) {
