@@ -22,8 +22,12 @@ pub const MAX_EVENTS: usize = 32;
 /// Presses and releases are told again for this long...
 pub const RETELL: Duration = Duration::from_secs(1);
 
-/// ...this often.
+/// ...this often...
 pub const RETELL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// ...the first time already this soon after a change: the datagram that told it may have
+/// been lost, and the next would only come a retelling later.
+pub const RETELL_SOON: Duration = Duration::from_millis(5);
 
 /// Game controllers a viewer can use at once.
 pub const MAX_PADS: usize = 4;
@@ -258,15 +262,25 @@ impl InputSender {
         self.changed = Some(Instant::now());
     }
 
-    /// Whether to tell it all again now (and when to check again, if not): for a while
-    /// after anything was pressed or released, or moved, in case the last datagram that
-    /// told it got lost.
-    pub fn is_due(&self, now: Instant) -> bool {
-        let pressed = self.recent.back().map(|(at, _)| *at);
-        let recent = (pressed.max(self.changed))
-            .is_some_and(|at| now.saturating_duration_since(at) < RETELL);
+    /// When to tell it all again, as of `now`, if it's to be told again: [`RETELL_SOON`]
+    /// after anything was pressed or released, or moved, then every [`RETELL_INTERVAL`] until
+    /// [`RETELL`] after (and for as long as a controller holds anything), in case the
+    /// datagrams that told it got lost.
+    pub fn due(&self, now: Instant) -> Option<Instant> {
+        let changed = self.recent.back().map(|(at, _)| *at).max(self.changed);
+        let next = match (self.sent, changed) {
+            (Some(sent), Some(changed)) if sent < changed + RETELL_SOON => changed + RETELL_SOON,
+            (Some(sent), _) => sent + RETELL_INTERVAL,
+            (None, changed) => changed.unwrap_or(now),
+        };
         let holding = self.pads.iter().flatten().any(|pad| !pad.is_idle());
-        (recent || holding) && self.sent.is_none_or(|sent| now - sent >= RETELL_INTERVAL)
+        let until = changed.map(|at| at + RETELL);
+        (holding || until.is_some_and(|until| now < until && next < until)).then_some(next)
+    }
+
+    /// Whether to tell it all again now (see [`InputSender::due`]).
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.due(now).is_some_and(|at| at <= now)
     }
 
     /// The datagram that tells it all.
@@ -560,9 +574,19 @@ mod tests {
         sender.press(Press::Key(4), true, start);
         assert!(sender.is_due(start));
         sender.datagram(start);
-        assert!(!sender.is_due(start + RETELL_INTERVAL / 2));
-        assert!(sender.is_due(start + RETELL_INTERVAL));
+        // Soon again, in case that one got lost...
+        assert_eq!(sender.due(start), Some(start + RETELL_SOON));
+        assert!(!sender.is_due(start + RETELL_SOON / 2));
+        assert!(sender.is_due(start + RETELL_SOON));
+        let soon = start + RETELL_SOON;
+        sender.datagram(soon);
+        // ...then now and then...
+        assert_eq!(sender.due(soon), Some(soon + RETELL_INTERVAL));
+        assert!(!sender.is_due(start + RETELL_INTERVAL));
+        assert!(sender.is_due(soon + RETELL_INTERVAL));
+        // ...until it's old, when there's nothing to wait for.
         assert!(!sender.is_due(start + RETELL));
+        assert_eq!(sender.due(start + RETELL), None);
     }
 
     #[test]

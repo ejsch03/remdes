@@ -404,6 +404,12 @@ impl Shared {
         self.pointer.lock().unwrap().0.complete()
     }
 
+    /// When to tell the sharer again what it may have missed (see [`Shared::retell`]).
+    pub fn retell_at(&self) -> Option<Instant> {
+        let remote = self.remote.lock().unwrap();
+        remote.as_ref()?.input.due(Instant::now())
+    }
+
     /// Tells the sharer again what it may have missed, if it's time.
     pub fn retell(&self) {
         let mut remote = self.remote.lock().unwrap();

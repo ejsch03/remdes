@@ -1229,6 +1229,14 @@ impl App {
         gui.into_iter().chain(overlay).min()
     }
 
+    /// When to tell the sharer again what it may have missed of the input.
+    fn retell_at(&self) -> Option<Instant> {
+        match &self.screen {
+            Screen::Watching(session) => session.shared.retell_at(),
+            Screen::Form => None,
+        }
+    }
+
     /// Runs until the window closes.
     fn run(&mut self, ep: &mut sdl2::EventPump) -> Result<()> {
         let mut dirty = true;
@@ -1279,7 +1287,9 @@ impl App {
                     None => {}
                 }
             }
-            let first = match self.due() {
+            // (Input the sharer may have missed goes again from here too: soon after it
+            // changed, which the network's thread wouldn't wake up for.)
+            let first = match self.due().into_iter().chain(self.retell_at()).min() {
                 Some(due) => {
                     let wait = due.saturating_duration_since(Instant::now());
                     // (Rounded up, so it's due then.)
@@ -1305,6 +1315,9 @@ impl App {
             // What the controllers hold goes to the sharer once for all the events.
             if std::mem::take(&mut self.pads_changed) {
                 self.tell_pads();
+            }
+            if let Screen::Watching(session) = &self.screen {
+                session.shared.retell();
             }
         }
     }

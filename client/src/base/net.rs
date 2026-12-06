@@ -30,6 +30,11 @@ const GOODBYE_INTERVAL: Duration = Duration::from_millis(20);
 /// keyframe.
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// A report that shouldn't wait (of a loss, a keyframe wanted, new wishes) goes again this
+/// long after, in case it got lost: the next one would only go a report interval later,
+/// and a repair waits for it.
+const REPORT_AGAIN: Duration = Duration::from_millis(5);
+
 /// Frames in a row that should show something, but give no picture, after which the
 /// decoder needs a keyframe. (It may hold back one or two.)
 const MAX_EMPTY: u32 = 8;
@@ -411,8 +416,12 @@ impl Receive<'_> {
         // What it was told the viewer wants, and the admin's order it was told.
         let mut told = self.wishes();
         let mut ordered = None;
-        // Wakes up now and then to report, and to notice that nothing comes.
-        self.udp.set_timeout(Some(REPORT_INTERVAL))?;
+        // When that goes again.
+        let mut again: Option<Instant> = None;
+        // Wakes up now and then to report, and to notice that nothing comes; sooner while a
+        // report is to go again.
+        let mut timeout = REPORT_INTERVAL;
+        self.udp.set_timeout(Some(timeout))?;
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -470,13 +479,32 @@ impl Receive<'_> {
             } else {
                 IDLE_REPORT_INTERVAL
             };
-            if std::mem::take(&mut urgent)
+            let is_urgent = std::mem::take(&mut urgent);
+            let repeat = again.is_some_and(|at| now >= at);
+            if is_urgent
+                || repeat
                 || report.congestion.is_some()
                 || report.loss.is_some()
                 || last_report.is_none_or(|last| now - last >= interval)
             {
                 last_report = Some(now);
                 self.report(&report);
+                if is_urgent {
+                    again = Some(now + REPORT_AGAIN);
+                } else if repeat {
+                    again = None;
+                }
+            }
+            // (A millisecond late is fine: it's set less often.)
+            let wait = again.map_or(REPORT_INTERVAL, |at| {
+                at.saturating_duration_since(Instant::now())
+                    .min(REPORT_INTERVAL)
+            });
+            if wait + Duration::from_millis(1) < timeout
+                || (again.is_none() && timeout != REPORT_INTERVAL)
+            {
+                timeout = wait;
+                self.udp.set_timeout(Some(timeout))?;
             }
             let n = match self.udp.receive(&mut datagram)? {
                 Received::Datagram(n, _) => n,
@@ -857,6 +885,18 @@ mod tests {
             let report = sharing.report(SECOND).unwrap();
             assert_eq!(report.lost, Some((1, 1)));
             assert!(start.elapsed() < Duration::from_millis(30));
+            // And soon again, in case that one got lost.
+            let first = Instant::now();
+            let mut again = None;
+            while let Some(report) = sharing.report(Duration::from_millis(20)) {
+                let after = first.elapsed();
+                assert_eq!(report.lost, Some((1, 1)));
+                if after >= REPORT_AGAIN - Duration::from_millis(1) {
+                    again = Some(after);
+                    break;
+                }
+            }
+            assert!(again.is_some(), "no report again within 20 ms");
             stop.store(true, Ordering::Relaxed);
         });
     }
