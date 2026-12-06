@@ -207,7 +207,7 @@ impl Decoder {
     /// window can take it from there.
     unsafe fn take_frame(&mut self) -> Result<Picture> {
         unsafe {
-            let picture = Picture(ff::av_frame_alloc());
+            let picture = Picture(ff::av_frame_alloc(), None);
             ensure!(!picture.0.is_null(), "out of memory");
             ff::av_frame_move_ref(picture.0, self.frame);
             let keep = KEEP_ON_GPU.load(Ordering::Relaxed);
@@ -219,7 +219,8 @@ impl Decoder {
             };
             match picture.gpu() {
                 None => Ok(picture),
-                Some(Gpu::Cuda | Gpu::Vaapi) if keep => Ok(picture),
+                Some(Gpu::Vaapi) if keep => Ok(picture.with_export()),
+                Some(Gpu::Cuda) if keep => Ok(picture),
                 Some(Gpu::D3d11) if keep && nv12() => Ok(picture),
                 Some(_) => picture.download(),
             }
@@ -281,8 +282,9 @@ pub enum Gpu {
     Other,
 }
 
-/// A decoded picture: in system memory, or on the GPU (see [`Picture::gpu`]).
-pub struct Picture(*mut ff::AVFrame);
+/// A decoded picture: in system memory, or on the GPU (see [`Picture::gpu`]); with its
+/// planes as DMA-BUFs if the decoding thread exported them (see [`Picture::exported`]).
+pub struct Picture(*mut ff::AVFrame, Option<Box<Picture>>);
 
 // SAFETY: the frame's buffers are reference-counted and never written to once decoded.
 unsafe impl Send for Picture {}
@@ -345,7 +347,7 @@ impl Picture {
     /// `AVDRMFrameDescriptor` (see [`Picture::dmabufs`]).
     pub fn export(&self) -> Result<Picture> {
         unsafe {
-            let exported = Picture(ff::av_frame_alloc());
+            let exported = Picture(ff::av_frame_alloc(), None);
             ensure!(!exported.0.is_null(), "out of memory");
             (*exported.0).format = AVPixelFormat::AV_PIX_FMT_DRM_PRIME as c_int;
             let flags = ff::AV_HWFRAME_MAP_READ as c_int;
@@ -355,6 +357,19 @@ impl Picture {
             )?;
             Ok(exported)
         }
+    }
+
+    /// Exports its planes now, for the window to take, if it can (else the window tries,
+    /// and says why it can't). Exporting waits until the picture is decoded: this way the
+    /// decoding thread does, not the window's (2.5 ms a 1080p frame on a Comet Lake laptop).
+    fn with_export(mut self) -> Self {
+        self.1 = self.export().ok().map(Box::new);
+        self
+    }
+
+    /// Its planes as DMA-BUFs, if the decoding thread exported them (see [`Picture::export`]).
+    pub fn exported(&self) -> Option<&Picture> {
+        self.1.as_deref()
     }
 
     /// What [`Picture::export`] made: its `AVDRMFrameDescriptor`.
@@ -378,7 +393,7 @@ impl Picture {
     /// A copy in system memory of a picture on the GPU.
     pub fn download(&self) -> Result<Picture> {
         unsafe {
-            let picture = Picture(ff::av_frame_alloc());
+            let picture = Picture(ff::av_frame_alloc(), None);
             ensure!(!picture.0.is_null(), "out of memory");
             let downloaded = ff::av_hwframe_transfer_data(picture.0, self.0, 0);
             check(downloaded, "downloading the frame from the GPU")?;

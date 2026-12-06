@@ -220,6 +220,163 @@ impl Scale {
     }
 }
 
+/// The picture as drawn, kept to be drawn again as it is rather than scaled again: when
+/// it's drawn more than once (the sharer's pointer moves over a still screen, the window's
+/// controls change, the window is exposed again).
+#[derive(Default)]
+struct Kept {
+    /// A framebuffer, its texture and their size.
+    target: Option<(glow::NativeFramebuffer, glow::NativeTexture, (i32, i32))>,
+    /// Whether it holds the picture as it's drawn now.
+    holds: bool,
+    /// The size the picture is drawn in, how many times it was drawn in it, and whether
+    /// the one before was drawn more than once (so that this one likely will be too).
+    size: (i32, i32),
+    draws: u32,
+    again: bool,
+    /// The framebuffer couldn't be made: pictures are always scaled.
+    failed: bool,
+}
+
+impl Kept {
+    /// Another picture comes.
+    fn replace(&mut self) {
+        self.again = self.draws > 1;
+        (self.draws, self.holds) = (0, false);
+    }
+
+    /// The picture is drawn in `size`: what's kept is of no use in another.
+    fn draw_in(&mut self, size: (i32, i32)) {
+        if size != self.size {
+            self.size = size;
+            (self.draws, self.again, self.holds) = (0, false, false);
+        }
+    }
+
+    /// The framebuffer to draw the picture in (of the size it's drawn in), if it's worth
+    /// keeping: drawn again, and scaled (else drawing it costs no more than copying it).
+    unsafe fn target(
+        &mut self,
+        gl: &glow::Context,
+        scaled: bool,
+    ) -> Option<glow::NativeFramebuffer> {
+        if !scaled || self.failed || (self.draws == 0 && !self.again) {
+            return None;
+        }
+        unsafe {
+            let (framebuffer, texture) = match self.target.take() {
+                Some((framebuffer, texture, size)) if size == self.size => {
+                    self.target = Some((framebuffer, texture, size));
+                    return Some(framebuffer);
+                }
+                Some((framebuffer, texture, _)) => (framebuffer, texture),
+                None => match Self::make(gl) {
+                    Some(made) => made,
+                    None => {
+                        self.failed = true;
+                        return None;
+                    }
+                },
+            };
+            self.target = Some((framebuffer, texture, self.size));
+            let (width, height) = self.size;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                width,
+                height,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                PixelUnpackData::Slice(None),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if complete != glow::FRAMEBUFFER_COMPLETE {
+                log::info!(
+                    "Pictures are scaled each time they're drawn: can't keep them ({complete:#x})"
+                );
+                self.delete(gl);
+                self.failed = true;
+                return None;
+            }
+            Some(framebuffer)
+        }
+    }
+
+    /// A framebuffer that draws into a texture of its own.
+    unsafe fn make(gl: &glow::Context) -> Option<(glow::NativeFramebuffer, glow::NativeTexture)> {
+        unsafe {
+            let (framebuffer, texture) = (gl.create_framebuffer(), gl.create_texture());
+            let (framebuffer, texture) = match (framebuffer, texture) {
+                (std::result::Result::Ok(framebuffer), std::result::Result::Ok(texture)) => {
+                    (framebuffer, texture)
+                }
+                (framebuffer, texture) => {
+                    if let std::result::Result::Ok(framebuffer) = framebuffer {
+                        gl.delete_framebuffer(framebuffer);
+                    }
+                    if let std::result::Result::Ok(texture) = texture {
+                        gl.delete_texture(texture);
+                    }
+                    return None;
+                }
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::NEAREST as i32);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            Some((framebuffer, texture))
+        }
+    }
+
+    /// Copies what's kept into the window's framebuffer, where the picture goes.
+    unsafe fn copy(&self, gl: &glow::Context, [x, y, width, height]: [i32; 4]) {
+        let Some((framebuffer, ..)) = self.target else {
+            return;
+        };
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.blit_framebuffer(
+                0,
+                0,
+                width,
+                height,
+                x,
+                y,
+                x + width,
+                y + height,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
+    unsafe fn delete(&mut self, gl: &glow::Context) {
+        if let Some((framebuffer, texture, _)) = self.target.take() {
+            unsafe {
+                gl.delete_framebuffer(framebuffer);
+                gl.delete_texture(texture);
+            }
+        }
+        self.holds = false;
+    }
+}
+
 /// What the textures and the conversion uniforms are currently set up for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Setup {
@@ -251,6 +408,8 @@ pub struct Video {
     /// The picture the textures show, or were last copied from on the GPU: its frame isn't
     /// decoded into again while they do.
     held: Option<Picture>,
+    /// The picture as drawn, if it's drawn again.
+    kept: Kept,
 }
 
 impl Video {
@@ -314,6 +473,7 @@ impl Video {
                 #[cfg(windows)]
                 dx: None,
                 held: None,
+                kept: Kept::default(),
             })
         }
     }
@@ -321,6 +481,7 @@ impl Video {
     /// Forgets the last picture: black until the next one. Lets go of the decoder's GPU.
     pub fn forget(&mut self) {
         self.setup = None;
+        self.kept.replace();
         self.let_go();
         self.update_viewport();
     }
@@ -363,6 +524,7 @@ impl Video {
     /// Puts a picture's planes into the textures, to be shown by [`Video::draw`]: from the
     /// GPU itself if it's there.
     pub fn upload(&mut self, gl: &glow::Context, picture: Picture) -> Result<()> {
+        self.kept.replace();
         let setup = Setup {
             format: picture.format()?,
             size: picture.size(),
@@ -455,7 +617,14 @@ impl Video {
             Gpu::Cuda => self.copy_on_gpu(picture, layout, size),
             Gpu::Vaapi => {
                 let dmabufs = self.dmabufs.as_mut().map_err(|e| anyhow!("{e:#}"))?;
-                let exported = picture.export()?;
+                let own;
+                let exported = match picture.exported() {
+                    Some(exported) => exported,
+                    None => {
+                        own = picture.export()?;
+                        &own
+                    }
+                };
                 let plane = |i| {
                     (
                         self.textures[i],
@@ -464,7 +633,7 @@ impl Video {
                     )
                 };
                 let planes: Vec<_> = (0..3).filter(|&i| layout.bytes[i] > 0).map(plane).collect();
-                dmabufs.show(gl, &exported, &planes)
+                dmabufs.show(gl, exported, &planes)
             }
             #[cfg(windows)]
             Gpu::D3d11 => {
@@ -587,6 +756,12 @@ impl Video {
                 return;
             };
             let [x, y, w, h] = self.viewport;
+            self.kept.draw_in((w, h));
+            if self.kept.holds {
+                self.kept.copy(gl, self.viewport);
+                self.kept.draws += 1;
+                return;
+            }
             let scale = Scale::new(size, (w, h));
             if self.scaled != Some(scale) {
                 self.scaled = Some(scale);
@@ -597,7 +772,14 @@ impl Video {
                     glow::DYNAMIC_DRAW,
                 );
             }
-            gl.viewport(x, y, w, h);
+            let kept = self.kept.target(gl, scale.taps > 0);
+            match kept {
+                Some(framebuffer) => {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                    gl.viewport(0, 0, w, h);
+                }
+                None => gl.viewport(x, y, w, h),
+            }
             gl.use_program(Some(self.program));
             for (binding, buffer) in [
                 (CONVERSION_BINDING, self.conversion),
@@ -612,12 +794,18 @@ impl Video {
             }
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            if kept.is_some() {
+                self.kept.copy(gl, self.viewport);
+                self.kept.holds = true;
+            }
+            self.kept.draws += 1;
         }
     }
 
     pub fn delete(&mut self, gl: &glow::Context) {
         self.let_go();
         unsafe {
+            self.kept.delete(gl);
             for tex in self.textures {
                 gl.delete_texture(tex);
             }
