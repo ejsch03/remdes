@@ -7,9 +7,13 @@
 //!
 //! The sharer sends packets, of at most [`MAX_PACKET`] bytes: a [`PacketHeader`], then up
 //! to [`MAX_PAYLOAD`] bytes of what its `kind` says.
-//! - Video: each encoded frame is split into `count` data packets, followed by `recovery`
+//! - Video: each encoded frame, and a byte that marks its end, is split into `count` data
+//!   packets of [`MAX_PAYLOAD`] bytes (the last may be shorter), followed by `recovery`
 //!   recovery packets (Reed-Solomon forward error correction): any `count` of the frame's
 //!   packets rebuild it, so up to `recovery` of them can be lost without losing the frame.
+//!   Data packets may go out while the rest of the frame is still being encoded (see
+//!   [`Packetizer::more`]): those can't tell `count` and `recovery` yet, but the last data
+//!   packet and the recovery packets always do.
 //! - Audio: one Opus packet each, plus a copy of the one before (see [`audio_packet`]).
 //! - Notices: that the sharer is still there, every [`HEARTBEAT_INTERVAL`], and at the end
 //!   why it ends the session (see [`Notice`]).
@@ -302,7 +306,7 @@ const ECHO: u32 = 4;
 const ADMIN: u32 = 8;
 
 /// A packet with a notice, sent at `sent_us`.
-pub fn notice_packet<'a>(buf: &'a mut [u8; MAX_PACKET], sent_us: u64, notice: Notice) -> &'a [u8] {
+pub fn notice_packet<'a>(buf: &'a mut [u8; MAX_PACKET], sent_us: u32, notice: Notice) -> &'a [u8] {
     let mut echoed = [0; ECHO_LEN];
     let (flags, payload) = match notice {
         Notice::Heartbeat {
@@ -422,11 +426,26 @@ pub const HEADER_LEN: usize = size_of::<PacketHeader>();
 /// Bytes of encoded frame carried by one datagram.
 pub const MAX_PAYLOAD: usize = MAX_PACKET - HEADER_LEN;
 
-/// Size of the shards error correction works on, for a frame of `frame_len` bytes: a
-/// datagram's worth, or just the frame (shards have even sizes) when it fits one datagram.
-/// Small frames are the most common, and their recovery should be no bigger than them.
-fn shard_len(frame_len: usize) -> usize {
-    frame_len.next_multiple_of(2).min(MAX_PAYLOAD)
+/// Follows a frame's last byte on the wire. What the last data datagram is padded with
+/// for error correction is zeros, which the frame may end with too: when that datagram is
+/// rebuilt, the end mark tells where the frame ended.
+const FRAME_END: u8 = 0x80;
+
+/// Data datagrams of a frame of `len` bytes: all but the last are full, and the last has
+/// the end mark.
+pub const fn data_count(len: usize) -> usize {
+    len / MAX_PAYLOAD + 1
+}
+
+/// Size of the shards error correction works on, for a frame of `count` data datagrams,
+/// the last of them `last_len` bytes long: a datagram's worth, or just that one (shards
+/// have even sizes) when there's only one. Small frames are the most common, and their
+/// recovery should be no bigger than them.
+const fn shard_len(count: usize, last_len: usize) -> usize {
+    match count {
+        1 => last_len.next_multiple_of(2),
+        _ => MAX_PAYLOAD,
+    }
 }
 
 const _: () = assert!(MAX_PAYLOAD.is_multiple_of(2));
@@ -510,11 +529,10 @@ pub const MAX_AUDIO_PACKET: usize = MAX_PAYLOAD / 2;
 
 /// Packs Opus packet number `seq`, followed by a copy of packet `seq - 1` (`previous`,
 /// possibly empty): losing one costs nothing as long as the next one arrives. In the
-/// header, `frame_id` is `seq`, `frame_len` the Opus packet's length and `recovery` the
-/// copy's.
+/// header, `frame_id` is `seq` and `recovery` the copy's length.
 pub fn audio_packet<'a>(
     buf: &'a mut [u8; MAX_PACKET],
-    sent_us: u64,
+    sent_us: u32,
     seq: u32,
     packet: &[u8],
     previous: &[u8],
@@ -523,12 +541,9 @@ pub fn audio_packet<'a>(
     let header = PacketHeader {
         sent_us,
         frame_id: seq,
-        frame_len: packet.len() as u32,
-        index: 0,
-        count: 1,
         kind: KIND_AUDIO,
-        depth: 0,
         recovery: previous.len() as u16,
+        ..Default::default()
     };
     let len = HEADER_LEN + packet.len() + previous.len();
     buf[..HEADER_LEN].copy_from_slice(bytemuck::bytes_of(&header));
@@ -553,9 +568,10 @@ pub struct AudioPacket<'a> {
 /// Reads an [`audio_packet`].
 pub fn parse_audio(packet: &[u8]) -> Option<AudioPacket<'_>> {
     let header = PacketHeader::read(packet)?;
-    let (len, previous) = (header.frame_len as usize, usize::from(header.recovery));
     let payload = &packet[HEADER_LEN..];
-    if header.kind != KIND_AUDIO || payload.len() != len + previous {
+    let previous = usize::from(header.recovery);
+    let len = payload.len().checked_sub(previous)?;
+    if header.kind != KIND_AUDIO {
         return None;
     }
     Some(AudioPacket {
@@ -568,24 +584,24 @@ pub fn parse_audio(packet: &[u8]) -> Option<AudioPacket<'_>> {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct PacketHeader {
-    /// When the sharer sent the frame, on its clock, in microseconds. The viewer tells
-    /// queueing delay from it (see [`crate::congestion`]).
-    pub sent_us: u64,
+    /// When the sharer sent it (a frame: started sending it), on its clock, in
+    /// microseconds, wrapping around every 71 minutes. The viewer tells queueing delay
+    /// from it (see [`crate::congestion`]).
+    pub sent_us: u32,
     /// Wrapping frame counter; a gap means a frame was lost.
     pub frame_id: u32,
-    /// Size of the whole encoded frame in bytes.
-    pub frame_len: u32,
     /// Position of this datagram within the frame: data datagrams are
     /// `0..count`, recovery datagrams `count..count + recovery`.
     pub index: u16,
-    /// Number of data datagrams the frame was split into.
-    pub count: u16,
     /// What the payload carries (`KIND_*`).
     pub kind: u8,
     /// How many frames before this one the newest it's predicted from is. 0 if it's
     /// predicted from none: it's a keyframe, and a decoder can start here.
     pub depth: u8,
-    /// Number of recovery datagrams sent after the data.
+    /// Number of data datagrams the frame was split into; 0 in those sent before the rest
+    /// of the frame was encoded, which couldn't tell.
+    pub count: u16,
+    /// Number of recovery datagrams sent after the data; 0 where `count` is.
     pub recovery: u16,
 }
 
@@ -593,6 +609,11 @@ impl PacketHeader {
     /// The header at the start of `datagram`, if it's long enough to have one.
     pub fn read(datagram: &[u8]) -> Option<Self> {
         Some(bytemuck::pod_read_unaligned(datagram.get(..HEADER_LEN)?))
+    }
+
+    /// Whether it's a video frame's recovery datagram.
+    pub const fn is_recovery(&self) -> bool {
+        self.count > 0 && self.index >= self.count
     }
 }
 
@@ -706,12 +727,25 @@ fn fec_error(e: reed_solomon_simd::Error) -> io::Error {
 
 /// Splits frames into datagrams and adds their recovery datagrams. Reuse one for
 /// every frame: it keeps its buffers.
+///
+/// A frame goes all at once ([`Packetizer::send`]), or as it's encoded: started with
+/// [`Packetizer::start`], what's there of it sent with [`Packetizer::more`] (again as more
+/// comes), and the rest with [`Packetizer::finish`] once it's all there.
 pub struct Packetizer {
     datagram: Box<[u8; MAX_PACKET]>,
-    /// The frame's last shard, zero-padded to full size for the encoder.
+    /// The frame's last data datagram: the rest of the frame and its end mark, zero-padded
+    /// to a shard's size for the encoder.
     last: Box<[u8; MAX_PAYLOAD]>,
     encoder: Option<ReedSolomonEncoder>,
+    /// The frame being sent: its per-frame fields...
+    header: PacketHeader,
+    /// ...and how many of its data datagrams went.
+    sent: usize,
 }
+
+/// The most data datagrams a frame has: indices are 16-bit, those of its recovery
+/// datagrams too, after the data's.
+const MAX_DATA: usize = u16::MAX as usize;
 
 impl Default for Packetizer {
     fn default() -> Self {
@@ -719,6 +753,8 @@ impl Default for Packetizer {
             datagram: Box::new([0; MAX_PACKET]),
             last: Box::new([0; MAX_PAYLOAD]),
             encoder: None,
+            header: PacketHeader::default(),
+            sent: 0,
         }
     }
 }
@@ -727,35 +763,97 @@ impl Packetizer {
     /// Passes `frame` to `send` as datagrams: the data first, so nothing waits for
     /// the error correction, then `fec`'s recovery datagrams.
     ///
-    /// `header` supplies the per-frame fields; `frame_len`, `index`, `count` and
-    /// `recovery` are filled in here. Returns the number of recovery datagrams.
+    /// `header` supplies the per-frame fields; `index`, `count` and `recovery` are filled
+    /// in here. Returns the number of recovery datagrams.
     pub fn send(
         &mut self,
         frame: &[u8],
-        mut header: PacketHeader,
+        header: PacketHeader,
+        fec: Fec,
+        send: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        self.start(header);
+        self.finish(frame, fec, send)
+    }
+
+    /// Starts on a frame, with `header`'s per-frame fields (see [`Packetizer::send`]).
+    pub fn start(&mut self, header: PacketHeader) {
+        self.header = PacketHeader {
+            index: 0,
+            count: 0,
+            recovery: 0,
+            ..header
+        };
+        self.sent = 0;
+    }
+
+    /// Passes the data datagrams that `frame`, the start of the frame, fills, and that
+    /// didn't go yet, to `send`. They can't tell how many there will be. What fills none
+    /// waits for more, or for [`Packetizer::finish`]: the last always goes then, with the
+    /// end mark.
+    pub fn more(
+        &mut self,
+        frame: &[u8],
+        mut send: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let full = (frame.len() / MAX_PAYLOAD).min(MAX_DATA - 1);
+        while self.sent < full {
+            let index = self.sent;
+            self.sent += 1;
+            let header = PacketHeader {
+                index: index as u16,
+                ..self.header
+            };
+            let chunk = &frame[index * MAX_PAYLOAD..][..MAX_PAYLOAD];
+            send_datagram(&mut self.datagram, &header, chunk, &mut send)?;
+        }
+        Ok(())
+    }
+
+    /// `frame` is all of the frame (what [`Packetizer::more`] had, and the rest): passes
+    /// its data datagrams that didn't go yet to `send`, then `fec`'s recovery datagrams.
+    /// Returns the number of recovery datagrams.
+    pub fn finish(
+        &mut self,
+        frame: &[u8],
         fec: Fec,
         mut send: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<usize> {
-        let count = frame.len().div_ceil(MAX_PAYLOAD);
+        let count = data_count(frame.len());
+        if count > MAX_DATA {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let recovery = fec.recovery(count);
-        header.frame_len = u32::try_from(frame.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        header.count = u16::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
-        header.recovery = recovery as u16;
-
+        let mut header = PacketHeader {
+            count: count as u16,
+            recovery: recovery as u16,
+            ..self.header
+        };
         let Self {
             datagram,
             last,
             encoder,
+            sent,
+            ..
         } = self;
-        for (index, chunk) in frame.chunks(MAX_PAYLOAD).enumerate() {
+        let (whole, rest) = frame.split_at((count - 1) * MAX_PAYLOAD);
+        let last_len = rest.len() + 1;
+        last[..rest.len()].copy_from_slice(rest);
+        last[rest.len()] = FRAME_END;
+        for index in *sent..count - 1 {
             header.index = index as u16;
+            let chunk = &whole[index * MAX_PAYLOAD..][..MAX_PAYLOAD];
             send_datagram(datagram, &header, chunk, &mut send)?;
         }
+        *sent = count;
+        header.index = (count - 1) as u16;
+        send_datagram(datagram, &header, &last[..last_len], &mut send)?;
         if recovery == 0 {
             return Ok(0);
         }
 
-        let shard_len = shard_len(frame.len());
+        let shard_len = shard_len(count, last_len);
+        last[last_len..shard_len].fill(0);
         let encoder = match encoder {
             Some(encoder) => {
                 encoder
@@ -767,16 +865,12 @@ impl Packetizer {
                 slot.insert(ReedSolomonEncoder::new(count, recovery, shard_len).map_err(fec_error)?)
             }
         };
-        for chunk in frame.chunks(MAX_PAYLOAD) {
-            let shard = if chunk.len() == shard_len {
-                chunk
-            } else {
-                last.fill(0);
-                last[..chunk.len()].copy_from_slice(chunk);
-                &last[..shard_len]
-            };
+        for shard in whole.as_chunks::<MAX_PAYLOAD>().0 {
             encoder.add_original_shard(shard).map_err(fec_error)?;
         }
+        encoder
+            .add_original_shard(&last[..shard_len])
+            .map_err(fec_error)?;
         let encoded = encoder.encode().map_err(fec_error)?;
         for (i, shard) in encoded.recovery_iter().enumerate() {
             header.index = (count + i) as u16;
@@ -789,6 +883,7 @@ impl Packetizer {
 /// A frame rebuilt by [`Reassembler`].
 #[derive(Debug)]
 pub struct Received<'a> {
+    /// The frame's header, with `count` and `recovery`.
     pub header: PacketHeader,
     pub data: &'a [u8],
     /// Frames lost between the previously received frame and this one.
@@ -879,40 +974,142 @@ pub struct Reassembler {
 /// A frame in the making.
 #[derive(Default)]
 struct Rebuild {
+    /// Its header, from the first of its datagrams that came; `count` and `recovery` once
+    /// one told them.
     header: PacketHeader,
-    /// Its data shards, `MAX_PAYLOAD` bytes apart (the last one zero-padded).
+    /// Whether to keep what comes, or only count it.
+    rebuild: bool,
+    /// Its data shards, `MAX_PAYLOAD` bytes apart (the last one zero-padded)...
     data: Vec<u8>,
-    /// Its recovery shards, `MAX_PAYLOAD` bytes apart.
+    /// ...and its recovery shards.
     recovery: Vec<u8>,
-    /// Which datagrams have arrived: data, then recovery.
-    arrived: Vec<bool>,
-    data_arrived: usize,
-    total_arrived: usize,
+    /// Which data datagrams have arrived (as far as any did, while `count` isn't known),
+    /// and which recovery datagrams.
+    data_arrived: Vec<bool>,
+    recovery_arrived: Vec<bool>,
+    data_count: usize,
+    recovery_count: usize,
+    /// How long the last data datagram is, once it came...
+    last_len: Option<usize>,
+    /// ...and the recovery datagrams, once one did.
+    shard_len: Option<usize>,
 }
 
 impl Rebuild {
     /// Starts over with another frame: to rebuild it, or only to count its datagrams.
     fn start(&mut self, header: PacketHeader, rebuild: bool) {
-        self.header = header;
-        let (count, recovery) = (usize::from(header.count), usize::from(header.recovery));
+        self.header = PacketHeader {
+            index: 0,
+            count: 0,
+            recovery: 0,
+            ..header
+        };
+        self.rebuild = rebuild;
         self.data.clear();
         self.recovery.clear();
-        if rebuild {
-            self.data.resize(count * MAX_PAYLOAD, 0);
-            self.recovery.resize(recovery * MAX_PAYLOAD, 0);
+        self.data_arrived.clear();
+        self.recovery_arrived.clear();
+        (self.data_count, self.recovery_count) = (0, 0);
+        (self.last_len, self.shard_len) = (None, None);
+    }
+
+    /// Its data datagrams, once one of its datagrams told.
+    fn count(&self) -> Option<usize> {
+        (self.header.count > 0).then_some(usize::from(self.header.count))
+    }
+
+    /// The datagrams it was sent as, as far as can be told.
+    fn sent(&self) -> usize {
+        self.count().map_or(self.data_arrived.len(), |count| {
+            count + usize::from(self.header.recovery)
+        })
+    }
+
+    /// Takes a datagram of it, which [`fits`] already. `None` if it doesn't fit those that
+    /// came before, or is one of them again.
+    fn take(&mut self, header: &PacketHeader, payload: &[u8]) -> Option<()> {
+        let index = usize::from(header.index);
+        let told = (header.count > 0).then_some((header.count, header.recovery));
+        let known = (self.header.count > 0).then_some((self.header.count, self.header.recovery));
+        // Its datagrams all say the same of it, as far as they know: those that couldn't
+        // tell `count` were ahead of the last data datagram.
+        let fits_the_rest = header.depth == self.header.depth
+            && match (told, known) {
+                (Some(told), Some(known)) => told == known,
+                (Some((count, _)), None) => self.data_arrived.len() < usize::from(count),
+                (None, Some((count, _))) => index + 1 < usize::from(count),
+                (None, None) => true,
+            };
+        let count = told.or(known).map(|(count, _)| usize::from(count));
+        let recovery_index = count
+            .filter(|count| index >= *count)
+            .map(|count| index - count);
+        let again = match recovery_index {
+            Some(i) => self.recovery_arrived.get(i) == Some(&true),
+            None => self.data_arrived.get(index) == Some(&true),
+        };
+        let same_shards =
+            recovery_index.is_none() || self.shard_len.is_none_or(|len| len == payload.len());
+        if !fits_the_rest || again || !same_shards {
+            return None;
         }
-        self.arrived.clear();
-        self.arrived.resize(count + recovery, false);
-        (self.data_arrived, self.total_arrived) = (0, 0);
+
+        if let (Some((count, recovery)), None) = (told, known) {
+            (self.header.count, self.header.recovery) = (count, recovery);
+            let (count, recovery) = (usize::from(count), usize::from(recovery));
+            self.data_arrived.resize(count, false);
+            self.recovery_arrived.resize(recovery, false);
+            if self.rebuild {
+                self.data.resize(count * MAX_PAYLOAD, 0);
+                self.recovery.resize(recovery * MAX_PAYLOAD, 0);
+            }
+        }
+        let (arrived, shards, at) = match recovery_index {
+            Some(i) => {
+                self.recovery_count += 1;
+                self.shard_len = Some(payload.len());
+                (&mut self.recovery_arrived, &mut self.recovery, i)
+            }
+            None => {
+                if self.data_arrived.len() <= index {
+                    self.data_arrived.resize(index + 1, false);
+                    if self.rebuild {
+                        self.data.resize((index + 1) * MAX_PAYLOAD, 0);
+                    }
+                }
+                self.data_count += 1;
+                if count == Some(index + 1) {
+                    self.last_len = Some(payload.len());
+                }
+                (&mut self.data_arrived, &mut self.data, index)
+            }
+        };
+        arrived[at] = true;
+        if self.rebuild {
+            shards[at * MAX_PAYLOAD..][..payload.len()].copy_from_slice(payload);
+        }
+        Some(())
+    }
+
+    /// Whether all its data is there, or enough datagrams to rebuild the rest, which it
+    /// does then. Returns whether it rebuilt some.
+    fn complete(&mut self, decoder: &mut Option<ReedSolomonDecoder>) -> Option<bool> {
+        let count = self.count()?;
+        if self.data_count == count {
+            return Some(false);
+        }
+        if self.data_count + self.recovery_count < count {
+            return None;
+        }
+        self.restore(decoder)?;
+        Some(true)
     }
 
     /// Restores the missing data shards from the shards that arrived.
     fn restore(&mut self, decoder: &mut Option<ReedSolomonDecoder>) -> Option<()> {
-        let (count, recovery, shard_len) = (
-            usize::from(self.header.count),
-            usize::from(self.header.recovery),
-            shard_len(self.header.frame_len as usize),
-        );
+        let (count, recovery) = (self.count()?, usize::from(self.header.recovery));
+        // Some recovery datagram came, or there'd be nothing to restore from.
+        let shard_len = self.shard_len?;
         let decoder = match decoder {
             Some(decoder) => {
                 decoder.reset(count, recovery, shard_len).ok()?;
@@ -920,20 +1117,58 @@ impl Rebuild {
             }
             slot => slot.insert(ReedSolomonDecoder::new(count, recovery, shard_len).ok()?),
         };
-        for (index, _) in (self.arrived.iter().enumerate()).filter(|(_, arrived)| **arrived) {
-            if index < count {
-                let shard = &self.data[index * MAX_PAYLOAD..][..shard_len];
-                decoder.add_original_shard(index, shard).ok()?;
-            } else {
-                let shard = &self.recovery[(index - count) * MAX_PAYLOAD..][..shard_len];
-                decoder.add_recovery_shard(index - count, shard).ok()?;
-            }
+        for (index, _) in (self.data_arrived.iter().enumerate()).filter(|(_, arrived)| **arrived) {
+            let shard = &self.data[index * MAX_PAYLOAD..][..shard_len];
+            decoder.add_original_shard(index, shard).ok()?;
+        }
+        for (i, _) in (self.recovery_arrived.iter().enumerate()).filter(|(_, arrived)| **arrived) {
+            let shard = &self.recovery[i * MAX_PAYLOAD..][..shard_len];
+            decoder.add_recovery_shard(i, shard).ok()?;
         }
         let restored = decoder.decode().ok()?;
         for (index, shard) in restored.restored_original_iter() {
             self.data[index * MAX_PAYLOAD..][..shard_len].copy_from_slice(shard);
         }
         Some(())
+    }
+
+    /// How long the frame is, once it's complete: up to its end mark.
+    fn len(&self) -> Option<usize> {
+        let start = (self.count()? - 1) * MAX_PAYLOAD;
+        let last_len = match self.last_len {
+            Some(len) => len,
+            // It was rebuilt, with the padding after the end mark.
+            None => {
+                let padded = self.shard_len.unwrap_or(MAX_PAYLOAD);
+                let shard = self.data.get(start..start + padded)?;
+                shard.iter().rposition(|&byte| byte != 0)? + 1
+            }
+        };
+        let end = start + last_len.checked_sub(1)?;
+        (self.data.get(end) == Some(&FRAME_END)).then_some(end)
+    }
+}
+
+/// Whether a video datagram is one [`Packetizer`] could have sent, by itself.
+fn fits(header: &PacketHeader, len: usize) -> bool {
+    let (index, count, recovery) = (
+        usize::from(header.index),
+        usize::from(header.count),
+        usize::from(header.recovery),
+    );
+    if count == 0 {
+        // It went before the rest of the frame was encoded: full, and not the last.
+        return recovery == 0 && len == MAX_PAYLOAD && index + 1 < MAX_DATA;
+    }
+    if count + recovery > MAX_DATA || index >= count + recovery {
+        return false;
+    }
+    match index + 1 {
+        next if next < count => len == MAX_PAYLOAD,
+        next if next == count => (1..=MAX_PAYLOAD).contains(&len),
+        // Recovery, as long as the shards.
+        _ if count == 1 => (2..=MAX_PAYLOAD).contains(&len) && len.is_multiple_of(2),
+        _ => len == MAX_PAYLOAD,
     }
 }
 
@@ -958,25 +1193,7 @@ impl Reassembler {
     pub fn push(&mut self, datagram: &[u8]) -> Option<Received<'_>> {
         let header = PacketHeader::read(datagram)?;
         let payload = &datagram[HEADER_LEN..];
-        if header.kind != KIND_VIDEO {
-            return None;
-        }
-
-        // Accept only what `Packetizer` produces.
-        let (len, count, recovery, index) = (
-            header.frame_len as usize,
-            usize::from(header.count),
-            usize::from(header.recovery),
-            usize::from(header.index),
-        );
-        if count == 0 || count != len.div_ceil(MAX_PAYLOAD) || index >= count + recovery {
-            return None;
-        }
-        let expected = match index < count {
-            true => (len - index * MAX_PAYLOAD).min(MAX_PAYLOAD),
-            false => shard_len(len),
-        };
-        if payload.len() != expected {
+        if header.kind != KIND_VIDEO || !fits(&header, payload.len()) {
             return None;
         }
 
@@ -987,29 +1204,12 @@ impl Reassembler {
             None => self.start(header, !is_over)?,
         };
         let frame = &mut self.frames[at];
-        let shape = |h: &PacketHeader| (h.frame_len, h.count, h.recovery);
-        if shape(&frame.header) != shape(&header) || mem::replace(&mut frame.arrived[index], true) {
-            return None;
-        }
-        frame.data_arrived += usize::from(index < count);
-        frame.total_arrived += 1;
+        frame.take(&header, payload)?;
         if is_over {
             return None;
         }
-        let shard = match index < count {
-            true => &mut frame.data[index * MAX_PAYLOAD..][..MAX_PAYLOAD],
-            false => &mut frame.recovery[(index - count) * MAX_PAYLOAD..][..MAX_PAYLOAD],
-        };
-        shard[..payload.len()].copy_from_slice(payload);
-
-        let recovered = if frame.data_arrived == count {
-            false
-        } else if frame.total_arrived == count {
-            frame.restore(&mut self.decoder)?;
-            true
-        } else {
-            return None;
-        };
+        let recovered = frame.complete(&mut self.decoder)?;
+        let len = frame.len()?;
 
         let lost = self.last.map_or(0, |last| id.wrapping_sub(last) - 1);
         self.last = Some(id);
@@ -1055,8 +1255,8 @@ impl Reassembler {
         let missed = self.counted.map_or(0, |last| id.wrapping_sub(last) - 1);
         // Frames that never showed up were probably about this size.
         let frames = 1 + if missed <= MAX_MISSED { missed } else { 0 };
-        self.sent += frame.arrived.len() as u64 * u64::from(frames);
-        self.arrived += frame.total_arrived as u64;
+        self.sent += frame.sent() as u64 * u64::from(frames);
+        self.arrived += (frame.data_count + frame.recovery_count) as u64;
         self.counted = Some(id);
     }
 
@@ -1122,27 +1322,120 @@ mod tests {
     ];
 
     #[test]
-    fn header_is_24_bytes() {
-        assert_eq!(HEADER_LEN, 24);
+    fn header_is_16_bytes() {
+        assert_eq!(HEADER_LEN, 16);
     }
 
     #[test]
     fn splits_frames_into_datagrams() {
         for len in LENGTHS {
             let (frame, ds) = datagrams(9, len, 0.0);
-            assert_eq!(ds.len(), len.div_ceil(MAX_PAYLOAD));
+            assert_eq!(ds.len(), data_count(len));
+            assert_eq!(ds.len(), (len + 1).div_ceil(MAX_PAYLOAD));
             let mut rebuilt = Vec::new();
             for (i, d) in ds.iter().enumerate() {
                 assert!(d.len() <= MAX_PACKET);
-                let h: PacketHeader = bytemuck::pod_read_unaligned(&d[..HEADER_LEN]);
+                let h = PacketHeader::read(d).unwrap();
                 assert_eq!((h.index as usize, h.count as usize), (i, ds.len()));
-                assert_eq!(
-                    (h.frame_len as usize, h.frame_id, h.sent_us, h.recovery),
-                    (len, 9, 42, 0)
-                );
+                assert_eq!((h.frame_id, h.sent_us, h.recovery), (9, 42, 0));
+                assert!(!h.is_recovery());
                 rebuilt.extend_from_slice(&d[HEADER_LEN..]);
             }
+            assert_eq!(rebuilt.pop(), Some(FRAME_END));
             assert_eq!(rebuilt, frame);
+        }
+    }
+
+    /// Packetizes a frame as it's encoded: `more` with what's there of it after each of
+    /// `steps` bytes, then `finish`.
+    fn streamed(frame: &[u8], steps: &[usize], fec: f32) -> Vec<Vec<u8>> {
+        let mut packetizer = Packetizer::default();
+        let mut out = Vec::new();
+        let mut keep = |d: &[u8]| {
+            out.push(d.to_vec());
+            Ok(())
+        };
+        packetizer.start(PacketHeader {
+            frame_id: 3,
+            sent_us: 42,
+            depth: 2,
+            ..Default::default()
+        });
+        for &end in steps {
+            packetizer.more(&frame[..end], &mut keep).unwrap();
+        }
+        packetizer
+            .finish(frame, Fec::Fixed(fec), &mut keep)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn frames_go_out_as_they_are_encoded() {
+        let frame: Vec<u8> = (0..10 * MAX_PAYLOAD + 7).map(|i| (i * 7) as u8).collect();
+        let steps = [
+            0,
+            100,
+            MAX_PAYLOAD,
+            MAX_PAYLOAD,
+            3 * MAX_PAYLOAD + 1,
+            9 * MAX_PAYLOAD,
+        ];
+        let ds = streamed(&frame, &steps, 0.2);
+        let (same, whole) = datagrams(0, frame.len(), 0.2);
+        assert_eq!(same, frame);
+        // The same datagrams, each once; those that went early can't tell the frame's
+        // size.
+        assert_eq!(ds.len(), whole.len());
+        for (i, (d, w)) in ds.iter().zip(&whole).enumerate() {
+            let (h, mut expected) = (
+                PacketHeader::read(d).unwrap(),
+                PacketHeader::read(w).unwrap(),
+            );
+            (expected.depth, expected.frame_id) = (2, 3);
+            if i < 9 {
+                (expected.count, expected.recovery) = (0, 0);
+            }
+            assert_eq!(h, expected, "{i}");
+            assert_eq!(d[HEADER_LEN..], w[HEADER_LEN..], "{i}");
+        }
+        // They rebuild it in any order, without the early ones too.
+        let count = data_count(frame.len());
+        let recovery = ds.len() - count;
+        let orders: [Vec<usize>; 4] = [
+            (0..ds.len()).collect(),
+            (0..ds.len()).rev().collect(),
+            (recovery..ds.len()).collect(),
+            (0..ds.len())
+                .filter(|i| !(2..2 + recovery).contains(i))
+                .rev()
+                .collect(),
+        ];
+        for order in orders {
+            // It's complete with `count` datagrams, rebuilt unless they're all data.
+            let rebuilt = order.iter().take(count).any(|&i| i >= count);
+            let got = feed(&mut Reassembler::default(), order.iter().map(|&i| &ds[i]));
+            assert_eq!(got, [(3, frame.clone(), 0, rebuilt)], "{order:?}");
+        }
+        // Little frames go out at the end, whatever came before.
+        let little = streamed(&frame[..500], &[0, 200, 500], 0.0);
+        let only: Vec<_> = little
+            .iter()
+            .map(|d| PacketHeader::read(d).unwrap().count)
+            .collect();
+        assert_eq!(only, [1]);
+    }
+
+    #[test]
+    fn a_rebuilt_frame_ends_where_it_did() {
+        // Frames may end in zeros, like the padding of the last shard.
+        for len in [1, 2, 5, MAX_PAYLOAD - 1, MAX_PAYLOAD, 3 * MAX_PAYLOAD - 2] {
+            let frame: Vec<u8> = (0..len).map(|i| if i + 3 < len { 7 } else { 0 }).collect();
+            let mut ds = streamed(&frame, &[], 0.5);
+            let count = data_count(len);
+            ds.remove(count - 1);
+            let got = feed(&mut Reassembler::default(), &ds);
+            assert_eq!(got, [(3, frame, 0, true)], "{len}");
         }
     }
 
@@ -1182,7 +1475,7 @@ mod tests {
         for len in LENGTHS {
             let (_, ds) = datagrams(0, len, 0.25);
             let recovery = ds.last().unwrap().len() - HEADER_LEN;
-            assert!(recovery <= len + 1 && recovery <= MAX_PAYLOAD, "{len}");
+            assert!(recovery <= len + 2 && recovery <= MAX_PAYLOAD, "{len}");
         }
     }
 
@@ -1200,7 +1493,7 @@ mod tests {
     fn rebuilds_frames_from_any_complete_set() {
         for len in LENGTHS {
             let (frame, ds) = datagrams(0, len, 0.25);
-            let count = len.div_ceil(MAX_PAYLOAD);
+            let count = data_count(len);
             let recovery = ds.len() - count;
             assert_eq!(recovery, recovery_count(count, 0.25));
 
@@ -1585,7 +1878,7 @@ mod tests {
             ..Default::default()
         };
         let (frame, ds) = datagrams_with(0, 40_000, Fec::Adaptive(estimate));
-        let count = 40_000usize.div_ceil(MAX_PAYLOAD);
+        let count = data_count(40_000);
         let recovery = ds.len() - count;
         assert_eq!(recovery, adaptive_recovery(count, 0.05, 0));
         let kept = ds.iter().skip(recovery);
@@ -1727,17 +2020,33 @@ mod tests {
     #[test]
     fn rejects_malformed_datagrams() {
         let mut r = Reassembler::default();
-        let (_, d) = datagrams(0, 3000, 0.2);
-        let mut bad_count = d[0].clone();
-        bad_count[18] = 9; // `count` no longer matches `frame_len`
+        let (frame, d) = datagrams(0, 3000, 0.2);
+        assert_eq!(d.len(), 4, "3 data datagrams, 1 recovery");
         let truncated = d[0][..HEADER_LEN + 5].to_vec();
-        let short_recovery = d[d.len() - 1][..d[d.len() - 1].len() - 1].to_vec();
+        let short_recovery = d[3][..d[3].len() - 1].to_vec();
+        // Only full datagrams go before the rest of the frame is encoded.
+        let mut early_last = d[2].clone();
+        early_last[12..16].fill(0);
+        let mut far = d[0].clone();
+        far[8..10].copy_from_slice(&7u16.to_le_bytes());
         let junk = [
             &d[0][..10].to_vec(),
-            &bad_count,
             &truncated,
             &short_recovery,
+            &early_last,
+            &far,
         ];
         assert!(feed(&mut r, junk).is_empty());
+        // What doesn't match the frame's other datagrams doesn't count toward it.
+        let mut bad_count = d[0].clone();
+        bad_count[12] = 4;
+        let mut early_past_the_end = d[0].clone();
+        early_past_the_end[8..10].copy_from_slice(&2u16.to_le_bytes());
+        early_past_the_end[12..16].fill(0);
+        let mut other_depth = d[0].clone();
+        other_depth[11] = 5;
+        let mixed = [&d[1], &bad_count, &early_past_the_end, &other_depth, &d[2]];
+        assert!(feed(&mut r, mixed).is_empty());
+        assert_eq!(feed(&mut r, [&d[0]]), [(0, frame, 0, false)]);
     }
 }

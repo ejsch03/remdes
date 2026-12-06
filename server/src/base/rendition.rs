@@ -285,10 +285,17 @@ impl<C> Rendition<C> {
         }
         let repaired = self.broadcast.prepare(encoder)?;
         let id = self.broadcast.next_frame_id();
-        if let Some(depth) = encoder.encode(&mut self.broadcast.frame, id)? {
-            let took = self.dirty.then(|| self.came.take()).flatten();
-            let took = took.map(|came| came.elapsed());
-            self.broadcast.send(depth, started.elapsed(), took);
+        match encoder.encode(&mut self.broadcast, id) {
+            Result::Ok(Some(depth)) => {
+                let took = self.dirty.then(|| self.came.take()).flatten();
+                let took = took.map(|came| came.elapsed());
+                self.broadcast.send(depth, started.elapsed(), took);
+            }
+            Result::Ok(None) => self.broadcast.abandon(),
+            Err(e) => {
+                self.broadcast.abandon();
+                return Err(e);
+            }
         }
         // Only after sending: it takes a while (as long as a game's frame, while one keeps
         // the GPU busy), and the frame doesn't need it.
@@ -850,6 +857,7 @@ mod tests {
             fps: 100,
             preset: 1,
             yuv444: false,
+            whole_frames: false,
         };
         let send = SendConfig {
             congestion_control: true,
@@ -1125,6 +1133,7 @@ mod tests {
                     fps: 60,
                     preset: 1,
                     yuv444: false,
+                    whole_frames: false,
                 },
                 renditions().send.clone(),
                 SECOND / 60,

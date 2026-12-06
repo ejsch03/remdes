@@ -20,11 +20,12 @@ use std::{
     ffi::{CStr, c_void},
     mem, ptr,
     sync::OnceLock,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::encoder::{
-    Device, EncoderConfig, Input, LEAST_RISE, SLICES, Source, references::References,
+    Device, EncoderConfig, Input, LEAST_RISE, Out, SLICES, Source, references::References,
     references_kept,
 };
 #[cfg(windows)]
@@ -40,6 +41,17 @@ pub use sys::{NV_ENC_BUFFER_FORMAT as BufferFormat, NV_ENC_BUFFER_FORMAT_ABGR};
 /// Sessions have room for pictures up to the next multiple of this size, so that a window
 /// that grows doesn't take another one each time.
 const ROOM: u32 = 128;
+
+/// How often NVENC is asked for more of a frame, while it's encoding the rest.
+const POLL_EVERY: Duration = Duration::from_micros(100);
+
+/// What `NV_ENC_LOCK_BITSTREAM::hwEncodeStatus` says of a frame that's all encoded. The
+/// header doesn't say; NVIDIA's examples on their forum go by it.
+const ENCODED: u32 = 2;
+
+/// Frames whose slices weren't seen to be done in time, one after another, or frames
+/// whose start went out but turned out otherwise: after this many, frames go out whole.
+const GIVE_UP: u32 = 3;
 
 // The `*_VER` macros from nvEncodeAPI.h (bindgen can't expand function-like macros).
 const fn struct_ver(ver: u32) -> u32 {
@@ -286,6 +298,18 @@ pub struct Encoder {
     dynamic_bitrate: bool,
     /// Whether the GPU can change the size without another session.
     dynamic_size: bool,
+    /// Whether the session writes out each slice once it's done, to be handed over early
+    /// (see [`Out::early`]).
+    subframe: bool,
+    /// Where slices start, which NVENC writes into: it insists on room for one per 16x16
+    /// block.
+    slice_offsets: Vec<u32>,
+    /// Slices in a frame, as the last frame had: once as many are done, it's all there.
+    slices: u32,
+    /// Frames in a row whose slices weren't seen to be done in time, and frames whose
+    /// start went out but turned out otherwise (see [`GIVE_UP`]).
+    late: u32,
+    spoiled: u32,
 }
 
 // SAFETY: an NVENC session can be driven from any thread as long as calls don't overlap,
@@ -338,6 +362,11 @@ impl Encoder {
             bitrate: cfg.bitrate,
             dynamic_bitrate: false,
             dynamic_size: false,
+            subframe: !cfg.whole_frames,
+            slice_offsets: Vec::new(),
+            slices: 0,
+            late: 0,
+            spoiled: 0,
         };
         match status {
             sys::NV_ENC_SUCCESS => {}
@@ -362,7 +391,7 @@ impl Encoder {
     /// Says what it encodes.
     fn introduce(&self) {
         println!(
-            "NVENC HEVC {}x{} @ {} fps, {:.1} Mbps, P{}, {}{}",
+            "NVENC HEVC {}x{} @ {} fps, {:.1} Mbps, P{}, {}{}{}",
             self.width,
             self.height,
             self.fps,
@@ -371,6 +400,11 @@ impl Encoder {
             if self.yuv444 { "4:4:4" } else { "4:2:0" },
             if self.references.kept() > 0 {
                 ", reference invalidation"
+            } else {
+                ""
+            },
+            if self.subframe {
+                ", slices sent as they're done"
             } else {
                 ""
             },
@@ -430,6 +464,7 @@ impl Encoder {
         self.register(source)?;
         self.references = References::new(self.references.kept());
         self.qp = 51;
+        self.slices = 0;
         self.request_keyframe();
         self.introduce();
         Ok(())
@@ -532,12 +567,13 @@ impl Encoder {
 
     /// Encodes the registered texture's current contents into `out`, as frame `id`
     /// (the id the viewer will know it by). The texture stays mapped until
-    /// [`Encoder::release`].
+    /// [`Encoder::release`]. Where the GPU can, `out` gets each slice as it's done (see
+    /// [`Out::early`]).
     ///
     /// Returns how many frames back it's predicted from (0 makes it a keyframe), see
     /// [`PacketHeader::depth`](common::proto::PacketHeader::depth), or `None` if NVENC
     /// produced no output.
-    pub fn encode(&mut self, out: &mut Vec<u8>, id: u32) -> Result<Option<u8>> {
+    pub fn encode(&mut self, out: &mut impl Out, id: u32) -> Result<Option<u8>> {
         if self.registered.is_null() {
             bail!("no input texture registered");
         }
@@ -549,28 +585,39 @@ impl Encoder {
         self.check(status, "nvEncMapInputResource")?;
         self.mapped = map.mappedResource;
 
-        let result = self.encode_mapped(&map, out, id);
+        // What it's predicted from, unless NVENC makes it a keyframe by itself.
+        let expected = match self.force_keyframe {
+            true => 0,
+            false => self.references.depth(id),
+        };
+        let result = self.encode_mapped(&map, out, id, expected);
         self.frame_idx = self.frame_idx.wrapping_add(1);
         if result.is_err() {
             let _ = self.release();
         }
-        let Some(keyframe) = result? else {
+        let Some((keyframe, early)) = result? else {
             return Ok(None);
         };
         let depth = match keyframe {
             true => 0,
             false => self.references.depth(id),
         };
+        if early && depth != expected {
+            self.spoil(out);
+        }
         self.references.encoded(id, keyframe);
         Ok(Some(depth))
     }
 
+    /// Returns whether the frame is a keyframe, and whether `out` got some of it early
+    /// (predicted from `depth` frames before).
     fn encode_mapped(
         &mut self,
         map: &sys::NV_ENC_MAP_INPUT_RESOURCE,
-        out: &mut Vec<u8>,
+        out: &mut impl Out,
         id: u32,
-    ) -> Result<Option<bool>> {
+        depth: u8,
+    ) -> Result<Option<(bool, bool)>> {
         let mut pic: sys::NV_ENC_PIC_PARAMS = unsafe { mem::zeroed() };
         pic.version = PIC_PARAMS_VER;
         pic.inputWidth = self.width;
@@ -592,11 +639,12 @@ impl Encoder {
             return Ok(None);
         }
         self.check(status, "nvEncEncodePicture")?;
+        out.frame().clear();
+        let early = self.polls() && self.hand_over(out, depth)?;
 
-        // Synchronous mode: this blocks until the frame is encoded.
-        let mut lock: sys::NV_ENC_LOCK_BITSTREAM = unsafe { mem::zeroed() };
-        lock.version = LOCK_BITSTREAM_VER;
-        lock.outputBitstream = self.bitstream;
+        // Synchronous mode: this blocks until the frame is encoded. However much came
+        // early, the frame is what this says.
+        let mut lock = self.lock_params();
         let status = unsafe { (self.api.nvEncLockBitstream.unwrap())(self.session, &mut lock) };
         self.check(status, "nvEncLockBitstream")?;
 
@@ -607,18 +655,120 @@ impl Encoder {
                 lock.bitstreamSizeInBytes as usize,
             )
         };
-        out.clear();
-        out.extend_from_slice(data);
+        let frame = out.frame();
+        let changed = early && !data.starts_with(frame);
+        frame.clear();
+        frame.extend_from_slice(data);
         self.qp = lock.frameAvgQP;
         let keyframe = matches!(
             lock.pictureType,
             sys::NV_ENC_PIC_TYPE_IDR | sys::NV_ENC_PIC_TYPE_I
         );
+        if self.subframe && lock.numSlices > 0 {
+            self.slices = lock.numSlices;
+        }
 
         let status =
             unsafe { (self.api.nvEncUnlockBitstream.unwrap())(self.session, self.bitstream) };
         self.check(status, "nvEncUnlockBitstream")?;
-        Ok(Some(keyframe))
+        if changed {
+            self.spoil(out);
+        }
+        Ok(Some((keyframe, early)))
+    }
+
+    /// What locks the output, with room for where slices start if NVENC reports that.
+    fn lock_params(&mut self) -> sys::NV_ENC_LOCK_BITSTREAM {
+        let mut lock: sys::NV_ENC_LOCK_BITSTREAM = unsafe { mem::zeroed() };
+        lock.version = LOCK_BITSTREAM_VER;
+        lock.outputBitstream = self.bitstream;
+        if self.subframe {
+            lock.sliceOffsets = self.slice_offsets.as_mut_ptr();
+        }
+        lock
+    }
+
+    /// Whether to hand frames over slice by slice: once a frame told how many slices
+    /// there are, unless that didn't work out.
+    fn polls(&self) -> bool {
+        self.subframe && self.slices > 0 && self.late < GIVE_UP && self.spoiled < GIVE_UP
+    }
+
+    /// Hands `out` what's done of the frame being encoded, as more is, until all of it
+    /// is or that takes too long; it's predicted from `depth` frames before. Returns
+    /// whether `out` got any.
+    fn hand_over(&mut self, out: &mut impl Out, depth: u8) -> Result<bool> {
+        let deadline = Instant::now() + self.frame_time() * 2;
+        let mut early = false;
+        loop {
+            let mut lock = self.lock_params();
+            lock.set_doNotWait(1);
+            let status = unsafe { (self.api.nvEncLockBitstream.unwrap())(self.session, &mut lock) };
+            let mut done = false;
+            match status {
+                sys::NV_ENC_SUCCESS => {
+                    done = lock.hwEncodeStatus == ENCODED || lock.numSlices >= self.slices;
+                    let len = lock.bitstreamSizeInBytes as usize;
+                    let frame = out.frame();
+                    let more = !done
+                        && lock.numSlices > 0
+                        && len > frame.len()
+                        && !lock.bitstreamBufferPtr.is_null();
+                    if more {
+                        // SAFETY: as in `encode_mapped`.
+                        let data = unsafe {
+                            std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, len)
+                        };
+                        frame.extend_from_slice(&data[frame.len()..]);
+                    }
+                    let status = unsafe {
+                        (self.api.nvEncUnlockBitstream.unwrap())(self.session, self.bitstream)
+                    };
+                    self.check(status, "nvEncUnlockBitstream")?;
+                    if more {
+                        out.early(depth);
+                        early = true;
+                    }
+                }
+                sys::NV_ENC_ERR_LOCK_BUSY => {}
+                status => {
+                    eprintln!(
+                        "NVENC: looking at a frame while it's encoded failed ({}); frames go \
+                         out whole from now on",
+                        status_name(status)
+                    );
+                    self.spoiled = GIVE_UP;
+                    return Ok(early);
+                }
+            }
+            if done {
+                self.late = 0;
+                return Ok(early);
+            }
+            if Instant::now() >= deadline {
+                self.late += 1;
+                if self.late == GIVE_UP {
+                    eprintln!(
+                        "NVENC doesn't tell when a frame's slices are done; frames go out \
+                         whole from now on"
+                    );
+                }
+                return Ok(early);
+            }
+            thread::sleep(POLL_EVERY);
+        }
+    }
+
+    /// What `out` got early isn't what the frame turned out to be.
+    fn spoil(&mut self, out: &mut impl Out) {
+        out.spoiled();
+        self.spoiled += 1;
+        if self.spoiled == GIVE_UP {
+            eprintln!(
+                "NVENC: what it said of frames while they were encoded turned out otherwise \
+                 {GIVE_UP} times; frames go out whole from now on"
+            );
+        }
     }
 
     fn check_support(&mut self, cfg: &EncoderConfig) -> Result<()> {
@@ -664,6 +814,11 @@ impl Encoder {
         if self.cap(sys::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0 {
             self.references = References::new(references_kept(self.most.0, self.most.1));
         }
+        self.subframe &= self.cap(sys::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK) != 0;
+        if self.subframe {
+            let blocks = self.most.0.div_ceil(16) * self.most.1.div_ceil(16);
+            self.slice_offsets = vec![0; blocks as usize];
+        }
         Ok(())
     }
 
@@ -685,8 +840,18 @@ impl Encoder {
         tune(&mut self.config, cfg, self.references.kept());
 
         let mut params = self.initialize_params();
-        let status =
+        let mut status =
             unsafe { (self.api.nvEncInitializeEncoder.unwrap())(self.session, &mut params) };
+        if status != sys::NV_ENC_SUCCESS && self.subframe {
+            eprintln!(
+                "NVENC won't hand over slices as they're done ({}); frames go out whole",
+                status_name(status)
+            );
+            self.subframe = false;
+            let mut params = self.initialize_params();
+            status =
+                unsafe { (self.api.nvEncInitializeEncoder.unwrap())(self.session, &mut params) };
+        }
         self.check(status, "nvEncInitializeEncoder")
     }
 
@@ -706,6 +871,9 @@ impl Encoder {
         params.frameRateDen = 1;
         params.enableEncodeAsync = 0;
         params.enablePTD = 1;
+        // Both only work in synchronous mode.
+        params.set_enableSubFrameWrite(self.subframe.into());
+        params.set_reportSliceOffsets(self.subframe.into());
         params.encodeConfig = &mut *self.config;
         params
     }

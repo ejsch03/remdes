@@ -4,7 +4,7 @@ use crate::*;
 use common::{
     cursor::{CursorReceiver, Place, Shape},
     input::{InputSender, MAX_PADS, Pad, Press},
-    proto::{Command, Motors, Order, Quality, Wishes},
+    proto::{Command, Motors, Order, Quality, Wishes, is_newer},
     roster::Member,
     udp::Udp,
 };
@@ -53,7 +53,7 @@ pub struct Shared {
     /// Where the sharer is, once the viewer joined.
     sharer: Mutex<Option<SocketAddr>>,
     /// Who's watching, as the sharer said last, and when it said so.
-    roster: Mutex<(u64, Vec<Member>)>,
+    roster: Mutex<(Option<u32>, Vec<Member>)>,
     /// What makes up the latency, as far as it's known.
     latency: Mutex<Timings>,
     /// The sharer's pointer, if it sends it apart from the pictures, and what its shape is
@@ -289,12 +289,12 @@ impl Shared {
 
     /// Follows what the sharer said at `sent_us` about who's watching, unless it said
     /// something newer already; returns whether that changed.
-    pub fn set_roster(&self, sent_us: u64, members: Vec<Member>) -> bool {
+    pub fn set_roster(&self, sent_us: u32, members: Vec<Member>) -> bool {
         let mut roster = self.roster.lock().unwrap();
-        if sent_us < roster.0 {
+        if roster.0.is_some_and(|last| is_newer(last, sent_us)) {
             return false;
         }
-        roster.0 = sent_us;
+        roster.0 = Some(sent_us);
         std::mem::replace(&mut roster.1, members) != roster.1
     }
 

@@ -1,6 +1,10 @@
 //! Encryption of everything after the handshake: AES-256-GCM, with keys of their own for
 //! each session and direction. Nothing can be read, changed, made up or repeated by
 //! someone on the way; what isn't authentic is ignored.
+//!
+//! Datagrams are numbered, and the number makes the nonce. Only its low 32 bits travel:
+//! the receiver takes the number with those bits that's nearest to the ones it has seen
+//! (as QUIC does with packet numbers). A wrong guess only fails authentication.
 
 use crate::proto::{MAX_DATAGRAM, MAX_PACKET};
 use aes_gcm::{Aes256Gcm, KeyInit, Tag, aead::AeadInOut};
@@ -11,7 +15,9 @@ pub const KEY_LEN: usize = 32;
 pub type Key = [u8; KEY_LEN];
 
 const TAG_LEN: usize = 16;
-const COUNTER_LEN: usize = 8;
+
+/// The bytes of its number a datagram carries: the low ones.
+const COUNTER_LEN: usize = 4;
 
 /// What sealing adds to a datagram: its number before, its authentication tag after.
 pub const SEAL_LEN: usize = COUNTER_LEN + TAG_LEN;
@@ -19,7 +25,7 @@ pub const SEAL_LEN: usize = COUNTER_LEN + TAG_LEN;
 /// The nonce of message number `counter`: never the same twice under one key.
 fn nonce(counter: u64) -> [u8; 12] {
     let mut nonce = [0; 12];
-    nonce[..COUNTER_LEN].copy_from_slice(&counter.to_le_bytes());
+    nonce[..8].copy_from_slice(&counter.to_le_bytes());
     nonce
 }
 
@@ -54,9 +60,14 @@ pub struct Sealer {
 
 impl Sealer {
     pub fn new(key: &Key) -> Self {
+        Self::numbering_from(key, 0)
+    }
+
+    /// One whose first datagram has number `next`.
+    fn numbering_from(key: &Key, next: u64) -> Self {
         Self {
             cipher: Cipher::new(key),
-            next: AtomicU64::new(0),
+            next: AtomicU64::new(next),
         }
     }
 
@@ -68,7 +79,7 @@ impl Sealer {
             COUNTER_LEN..COUNTER_LEN + packet.len(),
             packet.len() + SEAL_LEN,
         );
-        buf[..COUNTER_LEN].copy_from_slice(&counter.to_le_bytes());
+        buf[..COUNTER_LEN].copy_from_slice(&(counter as u32).to_le_bytes());
         buf[data.clone()].copy_from_slice(packet);
         let tag = self.cipher.seal(counter, &mut buf[data.clone()]);
         buf[data.end..end].copy_from_slice(&tag);
@@ -98,6 +109,19 @@ impl Window {
     const fn bit(number: u64) -> (usize, u64) {
         let i = number % WINDOW;
         ((i / 64) as usize, 1 << (i % 64))
+    }
+
+    /// The number whose low 32 bits are `low` that's nearest to the newest seen.
+    const fn expand(&self, low: u32) -> u64 {
+        const SPAN: u64 = 1 << 32;
+        let candidate = (self.next & !(SPAN - 1)) | low as u64;
+        if candidate.saturating_add(SPAN / 2) <= self.next {
+            candidate.saturating_add(SPAN)
+        } else if candidate > self.next.saturating_add(SPAN / 2) && candidate >= SPAN {
+            candidate - SPAN
+        } else {
+            candidate
+        }
     }
 
     /// Whether `number` wasn't seen yet, as far as can be told.
@@ -157,7 +181,7 @@ impl Opener {
     ) -> Option<&'a [u8]> {
         let (counter, rest) = datagram.split_first_chunk_mut::<COUNTER_LEN>()?;
         let (data, tag) = rest.split_last_chunk_mut::<TAG_LEN>()?;
-        let counter = u64::from_le_bytes(*counter);
+        let counter = self.window.expand(u32::from_le_bytes(*counter));
         // `u64::MAX` is never sent, and has no number after it.
         if counter == u64::MAX || !acceptable(&self.window, counter) {
             return None;
@@ -203,7 +227,8 @@ mod tests {
             assert_eq!(opener.open(&mut datagram), Some(&packet[..]));
         }
         // The same packet looks different each time.
-        assert_ne!(sealed(&sealer, b"same")[8..], sealed(&sealer, b"same")[8..]);
+        let same = || sealed(&sealer, b"same")[COUNTER_LEN..].to_vec();
+        assert_ne!(same(), same());
     }
 
     #[test]
@@ -224,7 +249,7 @@ mod tests {
         // A forgery doesn't get in the way of the real one.
         let mut opener = Opener::new(&KEY);
         let mut forged = datagram.clone();
-        forged[..8].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        forged[..COUNTER_LEN].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
         assert_eq!(opener.open(&mut forged), None);
         assert_eq!(opener.open(&mut datagram.clone()), Some(&b"picture"[..]));
     }
@@ -247,6 +272,33 @@ mod tests {
         assert!(open(2999));
         assert!(open(2998) && open(2500) && !open(2500));
         assert!(!open(1));
+    }
+
+    #[test]
+    fn numbers_carry_on_past_what_travels_of_them() {
+        // Around 2^32, and 2^33, where the low bits wrap around.
+        for start in [(1 << 32) - 1500, (1 << 33) - 700] {
+            let sealer = Sealer::numbering_from(&KEY, start);
+            let mut opener = Opener::new(&KEY);
+            opener.window.next = start;
+            let all: Vec<_> = (0..3000).map(|_| sealed(&sealer, b"x")).collect();
+            let mut open = |i: usize| opener.open(&mut all[i].clone()).is_some();
+            // In order, and reordered within the window, once each.
+            assert!((0..1490).all(&mut open));
+            assert!(open(1510) && open(1495) && open(1490) && !open(1495));
+            assert!((1491..1495).chain(1496..1510).all(&mut open));
+            assert!((1511..3000).all(&mut open));
+            assert!(!open(2000) && !open(0));
+        }
+        // Every low value is taken for the nearest number.
+        let mut window = Window::new();
+        window.next = (5 << 32) + 10;
+        assert_eq!(window.expand(9), (5 << 32) + 9);
+        assert_eq!(window.expand(u32::MAX), (5 << 32) - 1);
+        assert_eq!(window.expand(1 << 31), (5 << 32) + (1 << 31));
+        assert_eq!(window.expand((1 << 31) + 11), (4 << 32) + (1 << 31) + 11);
+        window.next = 3;
+        assert_eq!(window.expand(u32::MAX), u64::from(u32::MAX));
     }
 
     #[test]

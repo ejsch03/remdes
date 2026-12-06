@@ -221,7 +221,7 @@ fn stream(
             watching.restarted = Some((frame_id, Instant::now()));
             i = 0;
         }
-        let sent_us = start.elapsed().as_micros() as u64;
+        let sent_us = start.elapsed().as_micros() as u32;
         if beat.elapsed() >= HEARTBEAT_INTERVAL {
             let heartbeat = notice_packet(
                 &mut packet,

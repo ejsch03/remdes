@@ -272,7 +272,7 @@ impl Viewer {
     }
 
     /// Sends a notice, at `now_us` as the stream counts it.
-    pub fn notify(&self, notice: Notice, now_us: u64) {
+    pub fn notify(&self, notice: Notice, now_us: u32) {
         let mut packet = [0; MAX_PACKET];
         self.tell(notice_packet(&mut packet, now_us, notice));
     }

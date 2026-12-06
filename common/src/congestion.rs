@@ -42,6 +42,9 @@ const BASE_WINDOW_US: u64 = 5_000_000;
 /// cancels out: only how they compare to the least one matters.
 #[derive(Debug)]
 pub struct CongestionMeter {
+    /// The first delay, on clocks that wrap around (send times do): later ones count from
+    /// it, and stay near it.
+    first: Option<u32>,
     /// The least delay in the current and the previous window.
     base: [i64; 2],
     /// When the current window started, on the viewer's clock (µs).
@@ -57,6 +60,7 @@ pub struct CongestionMeter {
 impl Default for CongestionMeter {
     fn default() -> Self {
         Self {
+            first: None,
             base: [i64::MAX; 2],
             window_start: None,
             least: None,
@@ -67,11 +71,13 @@ impl Default for CongestionMeter {
 }
 
 impl CongestionMeter {
-    /// Counts a datagram of `len` bytes sent at `sent_us` on the sharer's clock and
-    /// received at `now_us` on the viewer's. Datagrams whose bytes shouldn't count
-    /// toward the received rate (audio) pass a `len` of 0; their delay still counts.
-    pub fn datagram(&mut self, now_us: u64, sent_us: u64, len: usize) {
-        let delay = now_us.wrapping_sub(sent_us) as i64;
+    /// Counts a datagram of `len` bytes sent at `sent_us` on the sharer's clock (wrapping
+    /// around) and received at `now_us` on the viewer's. Datagrams whose bytes shouldn't
+    /// count toward the received rate (audio) pass a `len` of 0; their delay still counts.
+    pub fn datagram(&mut self, now_us: u64, sent_us: u32, len: usize) {
+        let delay = (now_us as u32).wrapping_sub(sent_us);
+        let first = *self.first.get_or_insert(delay);
+        let delay = i64::from(delay.wrapping_sub(first) as i32);
         let start = *self.window_start.get_or_insert(now_us);
         if now_us.saturating_sub(start) >= BASE_WINDOW_US {
             self.base = [i64::MAX, self.base[0]];
@@ -395,11 +401,13 @@ mod tests {
     const MS: u64 = 1000;
 
     /// Feeds a frame of `datagrams` 1200-byte datagrams, sent at `sent_ms`, which all
-    /// took `delay_ms` to arrive. The sharer's clock is far ahead of the viewer's.
+    /// took `delay_ms` to arrive. The sharer's clock is far ahead of the viewer's, and
+    /// its send times wrap around 5 seconds in.
     fn frame(meter: &mut CongestionMeter, sent_ms: u64, delay_ms: u64, datagrams: usize) {
-        const OFFSET_US: u64 = 987_654_321_000;
+        const OFFSET_US: u64 = (987 << 32) + u32::MAX as u64 - 5_000_000;
+        let sent_us = (sent_ms * MS + OFFSET_US) as u32;
         for _ in 0..datagrams {
-            meter.datagram((sent_ms + delay_ms) * MS, sent_ms * MS + OFFSET_US, 1200);
+            meter.datagram((sent_ms + delay_ms) * MS, sent_us, 1200);
         }
     }
 

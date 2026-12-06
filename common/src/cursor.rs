@@ -6,7 +6,7 @@
 //! piece of the shape. The sharer sends the pieces when the shape changes, and again while
 //! the viewer's reports say it hasn't got them all ([`crate::proto::Report::cursor`]).
 
-use crate::proto::{HEADER_LEN, KIND_CURSOR, MAX_PACKET, MAX_PAYLOAD, PacketHeader};
+use crate::proto::{HEADER_LEN, KIND_CURSOR, MAX_PACKET, MAX_PAYLOAD, PacketHeader, is_newer};
 use bytemuck::{Pod, Zeroable};
 
 /// Shapes are this many pixels wide and high at most; the sharer shrinks larger ones.
@@ -126,7 +126,7 @@ const PIECE: usize = MAX_PAYLOAD - size_of::<Wire>();
 /// `shape`, if given.
 pub fn cursor_packet<'a>(
     buf: &'a mut [u8; MAX_PACKET],
-    sent_us: u64,
+    sent_us: u32,
     place: Place,
     piece: Option<(&Shape, usize)>,
 ) -> &'a [u8] {
@@ -164,7 +164,7 @@ pub fn cursor_packet<'a>(
 pub struct CursorReceiver {
     place: Option<Place>,
     /// When the sharer sent what `place` says.
-    sent_us: u64,
+    sent_us: u32,
     /// The newest shape that's complete, and its number.
     shape: Option<(u32, Shape)>,
     /// The one coming in.
@@ -208,7 +208,7 @@ impl CursorReceiver {
             shape: header.frame_id,
         };
         // Packets may come out of order: the newest place counts.
-        if self.place.is_none() || header.sent_us >= self.sent_us {
+        if self.place.is_none() || !is_newer(self.sent_us, header.sent_us) {
             changed.place = self.place != Some(place);
             (self.place, self.sent_us) = (Some(place), header.sent_us);
         }
@@ -335,7 +335,7 @@ mod tests {
         let mut buf = [0; MAX_PACKET];
         let order: Vec<usize> = (0..shape.pieces()).rev().collect();
         for (n, &i) in order.iter().enumerate() {
-            let packet = cursor_packet(&mut buf, 10 + n as u64, place(3), Some((&shape, i)));
+            let packet = cursor_packet(&mut buf, 10 + n as u32, place(3), Some((&shape, i)));
             assert!(packet.len() <= MAX_PACKET);
             let changed = receiver.receive(packet);
             assert_eq!(changed.place, n == 0);

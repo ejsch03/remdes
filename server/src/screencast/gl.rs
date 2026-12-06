@@ -998,6 +998,7 @@ mod tests {
             fps: 60,
             preset: 1,
             yuv444: false,
+            whole_frames: false,
         };
         let start = Instant::now();
         let (encoder, shared) = std::thread::spawn(move || {
@@ -1233,6 +1234,7 @@ mod tests {
             fps: 60,
             preset: 1,
             yuv444: std::env::var_os("REMDES_TEST_YUV444").is_some(),
+            whole_frames: false,
         };
         let start = Instant::now();
         let (encoder, shared) = std::thread::spawn({

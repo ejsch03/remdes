@@ -55,7 +55,7 @@ use subtle::ConstantTimeEq;
 pub(crate) const MAGIC: [u8; 4] = *b"rmds";
 
 /// Version of the protocol; sharer and viewer must agree.
-pub const VERSION: u8 = 10;
+pub const VERSION: u8 = 11;
 
 /// Size of one side's half of the key exchange.
 const HALF_LEN: usize = 33;

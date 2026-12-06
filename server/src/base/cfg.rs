@@ -170,6 +170,11 @@ pub struct Config {
     #[arg(long)]
     yuv444: bool,
 
+    /// Send each frame once it's all encoded, instead of each of its slices as soon as
+    /// NVENC has it (on GPUs that can).
+    #[arg(long)]
+    whole_frames: bool,
+
     /// Forward error correction: recovery packets added to each frame, so losing up to
     /// that many of its packets costs nothing. "auto" sizes them to the packet loss the
     /// viewer reports, down to none once the network has stayed clean long enough to go
@@ -320,6 +325,7 @@ impl Config {
             fps: self.fps(),
             preset: self.preset,
             yuv444: self.yuv444,
+            whole_frames: self.whole_frames,
         }
     }
 

@@ -40,7 +40,7 @@ const ADMIN: u8 = 4;
 /// A packet that tells of `members` (the first [`MAX_MEMBERS`]), sent at `sent_us`.
 pub fn roster_packet<'a>(
     buf: &'a mut [u8; MAX_PACKET],
-    sent_us: u64,
+    sent_us: u32,
     members: &[Member],
 ) -> &'a [u8] {
     let members = &members[..members.len().min(MAX_MEMBERS)];
@@ -72,7 +72,7 @@ pub fn roster_packet<'a>(
 }
 
 /// Reads a [`roster_packet`], and when it was sent.
-pub fn parse_roster(packet: &[u8]) -> Option<(u64, Vec<Member>)> {
+pub fn parse_roster(packet: &[u8]) -> Option<(u32, Vec<Member>)> {
     let header = PacketHeader::read(packet)?;
     let count = header.frame_id as usize;
     if header.kind != KIND_ROSTER

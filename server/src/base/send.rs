@@ -1,5 +1,5 @@
 #[cfg(any(windows, target_os = "linux"))]
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, Out};
 use crate::*;
 use common::{
     congestion::{RateControl, Sent},
@@ -8,7 +8,7 @@ use common::{
 use std::{
     collections::HashMap,
     fs::File,
-    mem,
+    io, mem,
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -66,9 +66,9 @@ impl Audience {
         }
     }
 
-    /// Microseconds since the epoch, for a packet's send time.
-    pub fn now_us(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
+    /// Microseconds since the epoch, for a packet's send time (wrapping around).
+    pub fn now_us(&self) -> u32 {
+        self.epoch.elapsed().as_micros() as u32
     }
 
     /// Sends a packet of audio to everyone who wants to hear it, except where `lose` says to
@@ -219,8 +219,9 @@ pub struct Sender {
     /// a keyframe of it, as there's nothing to send before that.
     offset: Option<u32>,
     packetizer: Packetizer,
-    /// The datagram being sent, sealed.
-    datagram: Box<[u8; MAX_DATAGRAM]>,
+    /// Where the frame being sent goes, unless it doesn't go anywhere.
+    sending: Option<SocketAddr>,
+    wire: Wire,
     fec: FecSetting,
     /// What frames' send times count from.
     epoch: Instant,
@@ -232,10 +233,41 @@ pub struct Sender {
     video_bytes: usize,
     sent_bytes: usize,
     since_report: Instant,
+    stats: ViewerStats,
+}
+
+/// How a viewer's datagrams go, and what those of the frame being sent add up to.
+struct Wire {
+    /// The datagram being sent, sealed.
+    datagram: Box<[u8; MAX_DATAGRAM]>,
     simulate_loss: f32,
     link: Option<SimulatedLink>,
     rng: Rng,
-    stats: ViewerStats,
+    datagrams: usize,
+    data_bytes: usize,
+    recovery_bytes: usize,
+}
+
+impl Wire {
+    /// Seals `packet` for `viewer` and sends it to `addr`.
+    fn send(&mut self, viewer: &Viewer, addr: SocketAddr, packet: &[u8]) -> io::Result<()> {
+        self.datagrams += 1;
+        let datagram = viewer.seal(packet, &mut self.datagram);
+        match PacketHeader::read(packet).is_some_and(|h| h.is_recovery()) {
+            true => self.recovery_bytes += datagram.len(),
+            false => self.data_bytes += datagram.len(),
+        }
+        if self.simulate_loss > 0.0 && self.rng.chance(self.simulate_loss) {
+            return io::Result::Ok(());
+        }
+        match &mut self.link {
+            Some(link) => {
+                link.send(datagram, addr);
+                io::Result::Ok(())
+            }
+            None => viewer.send_to(datagram, addr),
+        }
+    }
 }
 
 impl Sender {
@@ -254,7 +286,16 @@ impl Sender {
             next: 0,
             offset: None,
             packetizer: Packetizer::default(),
-            datagram: Box::new([0; MAX_DATAGRAM]),
+            sending: None,
+            wire: Wire {
+                datagram: Box::new([0; MAX_DATAGRAM]),
+                simulate_loss: cfg.simulate_loss,
+                link,
+                rng: Rng::new(),
+                datagrams: 0,
+                data_bytes: 0,
+                recovery_bytes: 0,
+            },
             fec: cfg.fec,
             epoch,
             bitrate,
@@ -262,9 +303,6 @@ impl Sender {
             video_bytes: 0,
             sent_bytes: 0,
             since_report: Instant::now(),
-            simulate_loss: cfg.simulate_loss,
-            link,
-            rng: Rng::new(),
             stats: ViewerStats::default(),
             viewer,
         }
@@ -324,8 +362,9 @@ impl Sender {
         rate.bitrate()
     }
 
-    /// Sends `frame`, the rendition's frame `id`, predicted from `depth` frames before.
-    fn send(&mut self, frame: &[u8], id: u32, depth: u8) {
+    /// Starts sending the rendition's frame `id`, predicted from `depth` frames before.
+    fn start(&mut self, id: u32, depth: u8) {
+        self.sending = None;
         let Some(offset) = self.offset else {
             return;
         };
@@ -335,53 +374,71 @@ impl Sender {
             self.stats.silent = true;
             return;
         };
-        let header = PacketHeader {
-            sent_us: self.epoch.elapsed().as_micros() as u64,
+        self.packetizer.start(PacketHeader {
+            sent_us: self.epoch.elapsed().as_micros() as u32,
             frame_id,
             kind: KIND_VIDEO,
             depth,
             ..Default::default()
+        });
+        self.sending = Some(addr);
+    }
+
+    /// Sends what `frame`, the start of the frame being sent, has that can go already.
+    fn more(&mut self, frame: &[u8]) {
+        let Some(addr) = self.sending else {
+            return;
+        };
+        let (wire, viewer) = (&mut self.wire, &self.viewer);
+        if let Err(e) = self
+            .packetizer
+            .more(frame, |packet| wire.send(viewer, addr, packet))
+        {
+            self.stats.send_error(&e);
+            self.sending = None;
+        }
+    }
+
+    /// Sends the rest of `frame`, the frame being sent, with its error correction.
+    fn finish(&mut self, frame: &[u8]) {
+        // It gets none of it, or no more (a send failed).
+        let Some(addr) = self.sending.take() else {
+            self.settle(0);
+            return;
         };
         let loss = self.viewer.loss();
         let fec = match self.fec {
             FecSetting::Auto => Fec::Adaptive(loss),
             FecSetting::Fixed(fec) => Fec::Fixed(fec),
         };
-        let (simulate_loss, rng, link) = (self.simulate_loss, &mut self.rng, &mut self.link);
-        let (viewer, buf) = (&self.viewer, &mut self.datagram);
-        let (mut data_bytes, mut recovery_bytes, mut datagrams) = (0, 0, 0);
-        let sent = self.packetizer.send(frame, header, fec, |packet| {
-            datagrams += 1;
-            let datagram = viewer.seal(packet, buf);
-            let is_recovery = PacketHeader::read(packet).is_some_and(|h| h.index >= h.count);
-            *(if is_recovery {
-                &mut recovery_bytes
-            } else {
-                &mut data_bytes
-            }) += datagram.len();
-            if simulate_loss > 0.0 && rng.chance(simulate_loss) {
-                return std::result::Result::Ok(());
-            }
-            match link {
-                Some(link) => {
-                    link.send(datagram, addr);
-                    std::result::Result::Ok(())
-                }
-                None => viewer.send_to(datagram, addr),
-            }
-        });
+        let (wire, viewer) = (&mut self.wire, &self.viewer);
+        let sent = (self.packetizer).finish(frame, fec, |packet| wire.send(viewer, addr, packet));
         if let Err(e) = sent {
             self.stats.send_error(&e);
         }
-        self.viewer.sent(datagrams);
-        self.video_bytes += frame.len();
-        self.sent_bytes += data_bytes + recovery_bytes;
-        self.stats.fec_bytes += recovery_bytes;
+        self.settle(frame.len());
         self.stats.loss = loss.loss;
         if let Some(rate) = &self.rate {
             self.stats.queue_us = rate.queue_us();
             self.stats.lowered_bitrate = (rate.bitrate() < self.bitrate).then(|| rate.bitrate());
         }
+    }
+
+    /// Sends nothing more of the frame being sent.
+    fn abandon(&mut self) {
+        self.sending = None;
+        self.settle(0);
+    }
+
+    /// Counts what went of a frame that's over, of which `video_bytes` were video.
+    fn settle(&mut self, video_bytes: usize) {
+        let wire = &mut self.wire;
+        self.viewer.sent(mem::take(&mut wire.datagrams));
+        let data_bytes = mem::take(&mut wire.data_bytes);
+        let recovery_bytes = mem::take(&mut wire.recovery_bytes);
+        self.video_bytes += video_bytes;
+        self.sent_bytes += data_bytes + recovery_bytes;
+        self.stats.fec_bytes += recovery_bytes;
     }
 }
 
@@ -404,8 +461,12 @@ pub struct Broadcast {
     last_keyframe: Option<Instant>,
     /// The last frame was one.
     at_keyframe: bool,
-    /// The frame to send next; encoders write into it.
+    /// The frame to send next; encoders write into it (see [`Out`]).
     pub frame: Vec<u8>,
+    /// The frame being encoded started going out: its id, and what it's predicted from.
+    sending: Option<(u32, u8)>,
+    /// What went out of it isn't its start after all.
+    spoiled: bool,
     stats: Stats,
 }
 
@@ -420,6 +481,8 @@ impl Broadcast {
             last_keyframe: None,
             at_keyframe: false,
             frame: Vec::new(),
+            sending: None,
+            spoiled: false,
             stats: Stats::default(),
         }
     }
@@ -545,10 +608,9 @@ impl Broadcast {
         Ok(repair == Repair::Keyframe)
     }
 
-    /// Sends [`Broadcast::frame`] to every viewer; it's predicted from `depth` frames
-    /// before (0: it's a keyframe). It's of a picture that came `took` ago, if it's a new
-    /// one.
-    pub fn send(&mut self, depth: u8, encode_time: Duration, took: Option<Duration>) {
+    /// Starts sending a frame predicted from `depth` frames before (0: it's a keyframe);
+    /// returns its id.
+    fn start(&mut self, depth: u8) -> u32 {
         let keyframe = depth == 0;
         self.at_keyframe = keyframe;
         let id = self.frame_id;
@@ -561,13 +623,35 @@ impl Broadcast {
             if keyframe {
                 sender.keyframe(id);
             }
-            sender.send(&self.frame, id, depth);
+            sender.start(id, depth);
+        }
+        id
+    }
+
+    /// Sends the rest of [`Broadcast::frame`] to every viewer, or all of it if none went
+    /// early; it's predicted from `depth` frames before (0: it's a keyframe). It took
+    /// `encode_time` to encode, and it's of a picture that came `took` ago, if it's a new
+    /// one.
+    pub fn send(&mut self, depth: u8, encode_time: Duration, took: Option<Duration>) {
+        let early = self.sending.take();
+        let spoiled = mem::take(&mut self.spoiled) || early.is_some_and(|(_, d)| d != depth);
+        if early.is_none() {
+            self.start(depth);
+        }
+        for sender in &mut self.senders {
+            if spoiled {
+                sender.abandon();
+                continue;
+            }
+            sender.finish(&self.frame);
             if let Some(took) = took {
                 sender.viewer.took(took);
             }
         }
 
-        self.stats.record(self.frame.len(), encode_time, keyframe);
+        self.stats.record(self.frame.len(), encode_time, depth == 0);
+        self.stats.early += u32::from(early.is_some());
+        self.stats.withheld += u32::from(spoiled);
         if let Some(secs) = self.stats.due() {
             self.stats.print(&self.name, secs);
             for sender in &mut self.senders {
@@ -576,12 +660,50 @@ impl Broadcast {
             println!();
         }
     }
+
+    /// The frame being encoded won't be: what went of it is all there is.
+    pub fn abandon(&mut self) {
+        self.spoiled = false;
+        if self.sending.take().is_some() {
+            self.senders.iter_mut().for_each(Sender::abandon);
+        }
+    }
+}
+
+/// An encoder puts frames into it, and what's done of them goes out at once.
+#[cfg(any(windows, target_os = "linux"))]
+impl Out for Broadcast {
+    fn frame(&mut self) -> &mut Vec<u8> {
+        &mut self.frame
+    }
+
+    fn early(&mut self, depth: u8) {
+        match self.sending {
+            _ if self.spoiled => return,
+            Some((_, started)) if started != depth => {
+                self.spoiled = true;
+                return;
+            }
+            Some(_) => {}
+            None => self.sending = Some((self.start(depth), depth)),
+        }
+        for sender in &mut self.senders {
+            sender.more(&self.frame);
+        }
+    }
+
+    fn spoiled(&mut self) {
+        self.spoiled = true;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::{crypt::Sealer, udp::Udp};
+    use common::{
+        crypt::{Opener, Sealer},
+        udp::{self, Udp},
+    };
 
     fn sender(id: u64) -> (Sender, Arc<Viewer>) {
         let cfg = SendConfig {
@@ -653,6 +775,93 @@ mod tests {
         assert_eq!(broadcast.take_repair(), Repair::None);
         broadcast.send(0, Duration::ZERO, None);
         assert_eq!(broadcast.repair_due(), None);
+    }
+
+    /// What the viewer got since this was last called: opened, in order.
+    fn received(viewer: &Viewer, opener: &mut Opener) -> Vec<Vec<u8>> {
+        let udp = viewer.udp();
+        udp.set_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut got = Vec::new();
+        while let udp::Received::Datagram(len, _) = udp.receive(&mut buf).unwrap() {
+            got.push(opener.open(&mut buf[..len]).unwrap().to_vec());
+        }
+        got
+    }
+
+    #[test]
+    fn frames_go_out_while_they_are_encoded() {
+        let (mut broadcast, viewer) = broadcast_to_one();
+        let mut opener = Opener::new(&[0; 32]);
+        let mut reassembler = Reassembler::default();
+        let mut got = |broadcast: &Broadcast| {
+            let datagrams = received(&viewer, &mut opener);
+            let frames = (datagrams.iter())
+                .filter_map(|d| {
+                    reassembler
+                        .push(d)
+                        .map(|f| (f.header.frame_id, f.data.to_vec()))
+                })
+                .collect::<Vec<_>>();
+            assert!(broadcast.sending.is_none() || frames.is_empty());
+            (datagrams, frames)
+        };
+        let frame = |seed: usize| (0..5000).map(|i| (i * 7 + seed) as u8).collect::<Vec<u8>>();
+        // Comes `early`, the start of the frame, then all of it.
+        let encode = |broadcast: &mut Broadcast, frame: &[u8], early: &[u8]| {
+            broadcast.frame = frame[..2500].to_vec();
+            Out::early(broadcast, 1);
+            assert_eq!(broadcast.sending.map(|(_, depth)| depth), Some(1));
+            broadcast.frame = early.to_vec();
+            Out::early(broadcast, 1);
+            broadcast.frame = frame.to_vec();
+        };
+
+        broadcast.frame = frame(0);
+        broadcast.send(0, Duration::ZERO, None);
+        assert_eq!(got(&broadcast).1, [(0, frame(0))]);
+
+        // What's done goes at once, as far as it fills datagrams; the rest once it's all
+        // encoded.
+        let first = frame(1);
+        encode(&mut broadcast, &first, &first[..2500]);
+        let (early, none) = got(&broadcast);
+        assert_eq!((early.len(), none), (2, vec![]));
+        assert!(
+            early
+                .iter()
+                .all(|d| PacketHeader::read(d).unwrap().count == 0)
+        );
+        broadcast.send(1, Duration::ZERO, None);
+        assert_eq!(got(&broadcast).1, [(1, first)]);
+
+        // A frame that turned out otherwise than what went goes no further...
+        let second = frame(2);
+        encode(&mut broadcast, &second, &second[..2500]);
+        Out::spoiled(&mut broadcast);
+        broadcast.send(1, Duration::ZERO, None);
+        let (early, none) = got(&broadcast);
+        let payloads: Vec<_> = early.iter().map(|d| &d[HEADER_LEN..]).collect();
+        let chunks: Vec<_> = second.chunks(MAX_PAYLOAD).take(2).collect();
+        assert_eq!((payloads, none), (chunks, vec![]));
+        // ...nor one predicted otherwise than it said...
+        let third = frame(3);
+        encode(&mut broadcast, &third, &third[..4000]);
+        broadcast.send(2, Duration::ZERO, None);
+        assert_eq!(got(&broadcast).1, []);
+        // ...nor one that the encoder gave up on.
+        let fourth = frame(4);
+        encode(&mut broadcast, &fourth, &fourth[..2500]);
+        broadcast.abandon();
+        assert_eq!(got(&broadcast).1, []);
+        assert_eq!(broadcast.stats.withheld, 2);
+
+        // Those count as lost.
+        let fifth = frame(5);
+        broadcast.frame = fifth.clone();
+        broadcast.send(1, Duration::ZERO, None);
+        assert_eq!(got(&broadcast).1, [(5, fifth)]);
+        assert_eq!(reassembler.newest(), Some(5));
     }
 
     #[test]

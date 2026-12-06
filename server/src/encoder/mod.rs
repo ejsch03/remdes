@@ -25,10 +25,38 @@ pub struct EncoderConfig {
     pub preset: u8,
     /// Encode full-resolution color (HEVC 4:4:4) instead of 4:2:0.
     pub yuv444: bool,
+    /// Hand frames over once they're all encoded, never slice by slice (see
+    /// [`Out::early`]).
+    pub whole_frames: bool,
 }
 
-/// Slices per frame, which decoders can work on in parallel.
+/// Slices per frame, which decoders can work on in parallel; NVENC can hand each over as
+/// it's done (see [`Out::early`]).
 pub const SLICES: u32 = 4;
+
+/// Where an encoder puts the frame it encodes.
+pub trait Out {
+    /// The frame, empty to begin with; the encoder adds to it.
+    fn frame(&mut self) -> &mut Vec<u8>;
+
+    /// What [`Out::frame`] has is the start of the frame as it will be, which is predicted
+    /// from `depth` frames before: it may go out while the rest is encoded. Called again as
+    /// more is there.
+    fn early(&mut self, depth: u8) {
+        let _ = depth;
+    }
+
+    /// What [`Out::early`] offered isn't the start of the frame after all (or it's
+    /// predicted otherwise): the frame mustn't reach anyone who got some of that.
+    fn spoiled(&mut self) {}
+}
+
+/// All at once.
+impl Out for Vec<u8> {
+    fn frame(&mut self) -> &mut Vec<u8> {
+        self
+    }
+}
 
 /// The bitrate rises by at least one part in this many at a time.
 pub const LEAST_RISE: u32 = 50;
@@ -205,7 +233,11 @@ impl Encoder {
     /// Returns how many frames back it's predicted from (0 makes it a keyframe), see
     /// [`PacketHeader::depth`](common::proto::PacketHeader::depth), or `None` if the
     /// encoder produced no output.
-    pub fn encode(&mut self, out: &mut Vec<u8>, id: u32) -> Result<Option<u8>> {
-        either!(self, e => e.encode(out, id))
+    pub fn encode(&mut self, out: &mut impl Out, id: u32) -> Result<Option<u8>> {
+        match self {
+            Self::Nvenc(e) => e.encode(out, id),
+            #[cfg(target_os = "linux")]
+            Self::Vaapi(e) => e.encode(out.frame(), id),
+        }
     }
 }
