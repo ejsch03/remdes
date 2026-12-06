@@ -1,0 +1,4 @@
+# Windows builds from Linux (scripts/build-windows.sh): link the C runtime into the
+# programs, so they need no MinGW DLLs.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

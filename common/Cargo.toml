@@ -1,0 +1,22 @@
+[package]
+name = "common"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+bytemuck = { workspace = true }
+socket2 = "0.6.5"
+# Forward error correction (Reed-Solomon, SIMD-accelerated).
+reed-solomon-simd = "3.1.0"
+# The password-authenticated key exchange, and what's derived from it.
+hkdf = "0.12.4"
+sha2 = "0.10.9"
+spake2 = "0.4.0"
+subtle = "2.6.1"
+# Random numbers and secrets.
+getrandom = "0.2.17"
+# Encryption.
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes"] }
+# Devices prove which they are by signing (see `device`).
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }

@@ -1,29 +1,18 @@
-[package]
-name = "remdes"
-version = "0.1.0"
-edition = "2024"
-
 [workspace]
-resolver = "2"
-members = ["client", "server"]
+members = ["client", "common", "server"]
+resolver = "3"
 
 [workspace.dependencies]
-anyhow = "1.0.100"
-bytemuck = { version = "1.24.0", features = ["derive"] }
-clap = { version = "4.5.53", features = ["derive"] }
-crossbeam-channel = "0.5.15"
-crossbeam-utils = "0.8.21"
-env_logger = "0.11.8"
-log = "0.4.29"
-lz4 = "1.28.1"
-parking_lot = "0.12.5"
-spin_sleep = "1.3.3"
-waitx = "0.3.0"
-
-[dependencies]
-anyhow = { workspace = true }
-bytemuck = { workspace = true }
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+env_logger = "0.11.12"
+log = "0.4.35"
 
 [profile.release]
 lto = true
 codegen-units = 1
+
+# The handshake takes a fifth of a second unoptimized.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3

@@ -5,20 +5,47 @@ edition = "2024"
 
 [dependencies]
 anyhow = { workspace = true }
-atomic_enum = "0.3.0"
 bytemuck = { workspace = true }
 clap = { workspace = true }
+common = { path = "../common" }
+# The connect form, drawn with the same OpenGL context as the video.
+egui = { version = "0.38.0", features = ["default_fonts"] }
+egui_glow = "0.38.0"
 env_logger = { workspace = true }
-glow = "0.16.0"
+glow = "0.17.0"
+# Saved passwords, and logins a one-time code let in: in the system's keyring (Secret
+# Service on Linux, Credential Manager on Windows), never in a file of the viewer's own.
+keyring = "4.2"
 log = { workspace = true }
-lz4 = { workspace = true }
-parking_lot = { workspace = true }
-pfrs = "0.1.3"
-remdes = { path = ".." }
-sdl2 = { version = "0.38.0", features = ["bundled", "static-link"] }
-spin_sleep = { workspace = true }
-waitx = { workspace = true }
+
+# FFmpeg for decoding only (libavcodec and libavutil), and SDL2: the system's...
+[target.'cfg(not(windows))'.dependencies]
+ffmpeg-sys-next = { version = "9.1.1", default-features = false, features = ["avcodec"] }
+sdl2 = { version = "0.38", features = ["use-pkgconfig"] }
+# To load CUDA's and EGL's functions where there are any, for pictures to stay on the GPU.
+libc = "0.2"
+
+# The desktop's light or dark theme, through its portal (zbus comes with the keyring anyway).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+# ...or on Windows, linked into the program, so it needs no DLLs. SDL2 is built from
+# the source in sdl2-sys; FFmpeg comes from FFMPEG_DIR (see scripts/build-windows.sh),
+# with libswresample for its Opus decoder.
+[target.'cfg(windows)'.dependencies]
+ffmpeg-sys-next = { version = "9.1.1", default-features = false, features = ["avcodec", "swresample", "static"] }
+sdl2 = { version = "0.38", features = ["bundled", "static-link"] }
+# To take D3D11VA's pictures from the GPU, for pictures to stay there.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+    # The theme and accent color, which the window's controls follow.
+    "Win32_System_Registry",
+] }
 
 [build-dependencies]
-naga = { version = "27.0.3", features = ["glsl-in"] }
+naga = { version = "29.0.4", features = ["glsl-in"] }
 shaderc = "0.10.1"

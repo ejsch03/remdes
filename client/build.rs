@@ -81,7 +81,10 @@ fn collect_shaders(dir: &Path) -> Vec<ShaderInfo> {
         let module_result = parser.parse(
             &naga::front::glsl::Options {
                 stage,
-                defines: Default::default(),
+                // It doesn't know this one, which takes and gives what `texture` does.
+                defines: [("textureGather".to_string(), "texture".to_string())]
+                    .into_iter()
+                    .collect(),
             },
             &src,
         );
@@ -252,9 +255,43 @@ fn generate_shader_registry(shaders: Vec<ShaderInfo>) {
     println!("[x] Generated shaders.rs ({} shaders)", shaders.len());
 }
 
+/// Windows links FFmpeg statically, from `FFMPEG_DIR`: link the system libraries it
+/// needs too, as its pkg-config files list them (a static-only build lists them with
+/// its own). After everything else, so the linker knows by then what FFmpeg wants.
+fn link_ffmpeg_dependencies() {
+    println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+    let Ok(dir) = std::env::var("FFMPEG_DIR") else {
+        return;
+    };
+    let mut libs = Vec::new();
+    for pc in ["libavcodec.pc", "libswresample.pc", "libavutil.pc"] {
+        let path = Path::new(&dir).join("lib/pkgconfig").join(pc);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if key == "Libs" || key == "Libs.private" {
+                libs.extend(value.split_whitespace().map(str::to_owned));
+            }
+        }
+    }
+    let own = ["-lavcodec", "-lswresample", "-lavutil"];
+    let mut seen = HashSet::new();
+    for lib in libs.iter().filter(|lib| lib.starts_with("-l")) {
+        if !own.contains(&lib.as_str()) && seen.insert(lib) {
+            println!("cargo:rustc-link-arg={lib}");
+        }
+    }
+}
+
 fn main() {
-    #[cfg(target_os = "windows")]
-    println!("cargo:rustc-link-lib=advapi32");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=advapi32");
+        link_ffmpeg_dependencies();
+    }
 
     println!("cargo:rerun-if-changed=shaders");
 

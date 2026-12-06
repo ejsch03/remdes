@@ -12,6 +12,13 @@ pub fn get_socket_addr(port: u16) -> SocketAddr {
         .expect("No available socket address(s)")
 }
 
+/// Random bytes, fit for secrets.
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::getrandom(&mut bytes).expect("the system has random numbers");
+    bytes
+}
+
 /// the duration of a single interval based on the given rate.
 pub const fn tick_dur(rate: f32) -> Duration {
     if !(rate.is_finite() && rate > 0.0) {
