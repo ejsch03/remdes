@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
     - name: Install SDL2, FFmpeg, PipeWire and D-Bus development files
       run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libavcodec-dev libavutil-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev
     - name: Build
