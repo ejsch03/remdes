@@ -16,3 +16,8 @@ codegen-units = 1
 # The handshake takes a fifth of a second unoptimized.
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
+
+# The first frame's error correction sets up tables, which took 0.15 s unoptimized on a
+# laptop CPU at its power-saving clock.
+[profile.dev.package.reed-solomon-simd]
+opt-level = 3

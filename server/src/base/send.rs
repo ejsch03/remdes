@@ -463,8 +463,10 @@ pub struct Broadcast {
     at_keyframe: bool,
     /// The frame to send next; encoders write into it (see [`Out`]).
     pub frame: Vec<u8>,
-    /// The frame being encoded started going out: its id, and what it's predicted from.
+    /// The frame being encoded started going out: its id, and what it's predicted from...
     sending: Option<(u32, u8)>,
+    /// ...and when.
+    early_at: Option<Instant>,
     /// What went out of it isn't its start after all.
     spoiled: bool,
     stats: Stats,
@@ -482,6 +484,7 @@ impl Broadcast {
             at_keyframe: false,
             frame: Vec::new(),
             sending: None,
+            early_at: None,
             spoiled: false,
             stats: Stats::default(),
         }
@@ -634,6 +637,7 @@ impl Broadcast {
     /// one.
     pub fn send(&mut self, depth: u8, encode_time: Duration, took: Option<Duration>) {
         let early = self.sending.take();
+        let ahead = self.early_at.take().map(|at| at.elapsed());
         let spoiled = mem::take(&mut self.spoiled) || early.is_some_and(|(_, d)| d != depth);
         if early.is_none() {
             self.start(depth);
@@ -651,6 +655,7 @@ impl Broadcast {
 
         self.stats.record(self.frame.len(), encode_time, depth == 0);
         self.stats.early += u32::from(early.is_some());
+        self.stats.ahead += ahead.unwrap_or_default();
         self.stats.withheld += u32::from(spoiled);
         if let Some(secs) = self.stats.due() {
             self.stats.print(&self.name, secs);
@@ -664,6 +669,7 @@ impl Broadcast {
     /// The frame being encoded won't be: what went of it is all there is.
     pub fn abandon(&mut self) {
         self.spoiled = false;
+        self.early_at = None;
         if self.sending.take().is_some() {
             self.senders.iter_mut().for_each(Sender::abandon);
         }
@@ -685,7 +691,10 @@ impl Out for Broadcast {
                 return;
             }
             Some(_) => {}
-            None => self.sending = Some((self.start(depth), depth)),
+            None => {
+                self.sending = Some((self.start(depth), depth));
+                self.early_at = Some(Instant::now());
+            }
         }
         for sender in &mut self.senders {
             sender.more(&self.frame);
@@ -832,8 +841,10 @@ mod tests {
                 .iter()
                 .all(|d| PacketHeader::read(d).unwrap().count == 0)
         );
+        thread::sleep(Duration::from_millis(5));
         broadcast.send(1, Duration::ZERO, None);
         assert_eq!(got(&broadcast).1, [(1, first)]);
+        assert!(broadcast.stats.ahead >= Duration::from_millis(5));
 
         // A frame that turned out otherwise than what went goes no further...
         let second = frame(2);

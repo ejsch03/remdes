@@ -209,6 +209,12 @@ pub struct Config {
     /// Mbps, or a comma-separated list of capacities that last 10 seconds each.
     #[arg(long, hide = true, value_delimiter = ',', value_parser = parse_capacity)]
     simulate_link: Vec<f32>,
+
+    /// Keep the GPU busy this percentage of the time, to see whether that keeps its clocks
+    /// (and encoding) up.
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u8).range(1..=100))]
+    warm_gpu: Option<u8>,
 }
 
 impl Config {
@@ -220,6 +226,11 @@ impl Config {
     #[cfg(target_os = "linux")]
     pub fn gpu(&self) -> Option<&Path> {
         self.gpu.as_deref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const fn warm_gpu(&self) -> Option<u8> {
+        self.warm_gpu
     }
 
     #[cfg(target_os = "linux")]

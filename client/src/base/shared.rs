@@ -56,6 +56,9 @@ pub struct Shared {
     roster: Mutex<(Option<u32>, Vec<Member>)>,
     /// What makes up the latency, as far as it's known.
     latency: Mutex<Timings>,
+    /// How pictures reached the screen after the swap, since it was last taken, where the
+    /// system tells (see [`Presentation`]).
+    presented: Mutex<Presented>,
     /// The sharer's pointer, if it sends it apart from the pictures, and what its shape is
     /// like once all of it came.
     pointer: Mutex<(CursorReceiver, Option<Look>)>,
@@ -323,6 +326,17 @@ impl Shared {
         let shown = &mut self.latency.lock().unwrap().shown;
         shown.0 += time;
         shown.1 += 1;
+    }
+
+    /// Pictures reached the screen (or never did) as `presented` tells.
+    pub fn presented(&self, presented: Presented) {
+        self.presented.lock().unwrap().add(presented);
+    }
+
+    /// How pictures reached the screen since the last call, if the system told about any.
+    pub fn take_presented(&self) -> Option<Presented> {
+        let presented = std::mem::take(&mut *self.presented.lock().unwrap());
+        (!presented.is_empty()).then_some(presented)
     }
 
     /// The latency, once the sharer told the round trip and a picture was shown; averages

@@ -17,6 +17,7 @@ mod pointer;
 mod portal;
 mod scale;
 mod timer;
+mod warm;
 
 pub use portal::Pick;
 
@@ -131,7 +132,7 @@ impl Capture {
         println!("Sharing {}", source.description);
         let audience = Arc::<Audience>::default();
         let (encoder, send, interval) = (cfg.encoder(), cfg.send_config(), cfg.tps());
-        let gpu = cfg.gpu().map(Path::to_owned);
+        let (gpu, warm) = (cfg.gpu().map(Path::to_owned), cfg.warm_gpu());
         let switcher = Switcher {
             messages: Arc::new(Mutex::new(None)),
             sharing: Arc::new(Mutex::new(Some(source.description.clone()))),
@@ -152,6 +153,7 @@ impl Capture {
                 let run = run(
                     source,
                     gpu.as_deref(),
+                    warm,
                     &thread_switcher,
                     renditions,
                     thread_audience,
@@ -485,12 +487,17 @@ fn serialize(object: Object) -> Result<Vec<u8>> {
 fn run(
     source: Source,
     wanted: Option<&Path>,
+    warm: Option<u8>,
     switcher: &Switcher,
     renditions: Renditions<Gpu>,
     audience: Arc<Audience>,
     ready: &mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let gpu = Gpu::new(wanted)?;
+    let warm = match warm {
+        Some(percent) => Some((gpu.share()?, percent)),
+        None => None,
+    };
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -607,6 +614,10 @@ fn run(
     let waker = messages.clone();
     audience.set_waker(move || drop(waker.send(Message::Wake)));
     *switcher.messages.lock().unwrap() = Some(messages);
+    // Gone before the GPU it shares.
+    let _warm = warm
+        .map(|(shared, percent)| warm::Warm::start(shared, percent))
+        .transpose()?;
     let _ = ready.send(std::result::Result::Ok(()));
     mainloop.run();
     *switcher.messages.lock().unwrap() = None;

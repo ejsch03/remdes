@@ -40,6 +40,8 @@ pub struct Summary {
     pub shown_fps: f64,
     /// How long pictures take from coming to the sharer to being shown, about.
     pub latency: Option<Latency>,
+    /// How they reached the screen after that, where the system tells.
+    pub presented: Option<Presented>,
     pub mbps: f64,
     /// How long decoding a frame took on average, in milliseconds.
     pub decode_ms: f64,
@@ -140,6 +142,7 @@ impl Stats {
             fps: f64::from(self.received) / secs,
             shown_fps: f64::from(shown) / secs,
             latency: self.shared.take_latency(),
+            presented: self.shared.take_presented(),
             mbps: self.bytes as f64 * 8.0 / secs / 1e6,
             decode_ms: decode_us as f64 / 1e3 / f64::from(decoded.max(1)),
             queue_ms: f64::from(self.queue_us) / 1e3,
@@ -157,6 +160,15 @@ impl Stats {
                 latency.sharer_ms,
                 latency.network_ms,
                 latency.viewer_ms,
+            );
+        }
+        if let Some(presented) = summary.presented {
+            print!(
+                "  on screen {:.1} ms after the swap ({:.0}% never, zero-copy {:.0}%, vsync {:.0}%)",
+                presented.after_ms(),
+                presented.discarded_share() * 100.0,
+                presented.zero_copy_share() * 100.0,
+                presented.vsync_share() * 100.0,
             );
         }
         if decoded > 0 {

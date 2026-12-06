@@ -153,6 +153,9 @@ impl Overlay {
 struct App {
     cfg: Config,
     sdl: sdl2::Sdl,
+    /// When pictures reach the screen, if the system tells. Before `view`: it uses the
+    /// window's connection to the display, which goes with the window.
+    presentation: Option<Presentation>,
     view: View,
     ev: sdl2::EventSubsystem,
     gl: Arc<glow::Context>,
@@ -974,6 +977,13 @@ impl App {
                     latency.viewer_ms,
                 ));
             }
+            if let Some(presented) = summary.presented {
+                lines.push(format!(
+                    "on screen {:.1} ms after the swap, {:.0}% never",
+                    presented.after_ms(),
+                    presented.discarded_share() * 100.0,
+                ));
+            }
             lines.push(format!("decoded in {:.1} ms", summary.decode_ms));
             lines.push(format!("{:.1} ms in network queues", summary.queue_ms));
             lines.push(format!("{:.1}% packet loss", summary.loss * 100.0));
@@ -1118,11 +1128,17 @@ impl App {
                 }
             }
         }
-        self.view.window.gl_swap_window();
-        if let Screen::Watching(session) = &mut self.screen
-            && let Some(arrived) = session.arrived.take()
-        {
-            session.shared.shown_after(arrived.elapsed());
+        match (&self.screen, &mut self.presentation) {
+            (Screen::Watching(_), Some(presentation)) => presentation.swap(&self.view.window),
+            _ => self.view.window.gl_swap_window(),
+        }
+        if let Screen::Watching(session) = &mut self.screen {
+            if let Some(arrived) = session.arrived.take() {
+                session.shared.shown_after(arrived.elapsed());
+            }
+            if let Some(presentation) = &mut self.presentation {
+                session.shared.presented(presentation.take());
+            }
         }
         #[cfg(debug_assertions)]
         unsafe {
@@ -1375,6 +1391,7 @@ fn run(cfg: Config) -> Result<()> {
     let mut app = App {
         cfg,
         sdl,
+        presentation: Presentation::new(&view.window),
         view,
         ev,
         gl: gl.clone(),

@@ -822,6 +822,7 @@ impl Gpu {
 pub struct Shared {
     make_current:
         unsafe extern "C" fn(EglDisplay, *mut c_void, *mut c_void, EglContext) -> EglBoolean,
+    get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     destroy_context: unsafe extern "C" fn(EglDisplay, EglContext) -> EglBoolean,
     get_error: unsafe extern "C" fn() -> EglInt,
     display: EglDisplay,
@@ -844,6 +845,13 @@ impl Shared {
     /// Makes no context current on the calling thread.
     pub fn release(&self) {
         unsafe { (self.make_current)(self.display, null_mut(), null_mut(), null_mut()) };
+    }
+
+    /// OpenGL's functions, for the thread it's current on.
+    pub fn gl(&self) -> glow::Context {
+        unsafe {
+            glow::Context::from_loader_function_cstr(|name| (self.get_proc_address)(name.as_ptr()))
+        }
     }
 }
 
@@ -893,6 +901,7 @@ impl Gpu {
             egl.check(!context.is_null(), "eglCreateContext")?;
             Ok(Shared {
                 make_current: egl.make_current,
+                get_proc_address: egl.get_proc_address,
                 destroy_context: egl.destroy_context,
                 get_error: egl.get_error,
                 display: self.display,

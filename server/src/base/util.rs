@@ -10,8 +10,10 @@ pub struct Stats {
     bytes: usize,
     /// Losses repaired by invalidating reference frames.
     pub invalidations: u32,
-    /// Frames that started going out before they were all encoded...
+    /// Frames that started going out before they were all encoded, and how long before
+    /// they were, in all...
     pub early: u32,
+    pub ahead: Duration,
     /// ...and of those, frames that turned out otherwise than what went, and went no
     /// further.
     pub withheld: u32,
@@ -28,6 +30,7 @@ impl Default for Stats {
             bytes: 0,
             invalidations: 0,
             early: 0,
+            ahead: Duration::ZERO,
             withheld: 0,
             encode_total: Duration::ZERO,
             encode_max: Duration::ZERO,
@@ -70,8 +73,9 @@ impl Stats {
         }
         if self.early > 0 {
             print!(
-                "  sent while encoding {:.0}%",
-                100.0 * f64::from(self.early) / frames
+                "  sent while encoding {:.0}%, {:.2} ms ahead",
+                100.0 * f64::from(self.early) / frames,
+                self.ahead.as_secs_f64() * 1e3 / f64::from(self.early),
             );
         }
         if self.withheld > 0 {
