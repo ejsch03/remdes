@@ -55,10 +55,22 @@ pub enum Pick {
     Once,
 }
 
-/// How long the user gets to pick what to share.
+/// How long to wait for the user to pick what to share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// As long as it takes: there's nothing to share meanwhile (the server is starting).
+    Unbounded,
+    /// Up to [`PICK_TIMEOUT`], where giving up leaves something: what's shared stays, or a
+    /// later try may get it without asking (once the screen is back, say).
+    Bounded,
+}
+
+/// How long a [`Wait::Bounded`] pick may take.
 const PICK_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the portal gets to answer anything else.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A saved choice comes back at once: after this long, the desktop is asking instead.
+const NUDGE_AFTER: Duration = Duration::from_secs(2);
 
 /// A running screen cast. Dropping it ends the cast: the portal closes the session
 /// along with this D-Bus connection.
@@ -118,13 +130,16 @@ impl Portal {
         )
     }
 
-    /// Calls a method that answers through a Request object, and waits up to `timeout`
-    /// for the Response. `args` builds the arguments around the options it is given.
+    /// Calls a method that answers through a Request object, and waits for the Response:
+    /// up to `timeout`, or for as long as it takes without one. `args` builds the
+    /// arguments around the options it is given. `nudge` is said once the Response has
+    /// taken [`NUDGE_AFTER`].
     fn request<A: AppendAll>(
         &mut self,
         method: &str,
         args: impl FnOnce(PropMap) -> A,
-        timeout: Duration,
+        timeout: Option<Duration>,
+        mut nudge: Option<&str>,
     ) -> Result<PropMap> {
         self.requests += 1;
         let token = format!("remdes{}", self.requests);
@@ -151,7 +166,7 @@ impl Portal {
             .method_call(SCREEN_CAST, method, args(options))
             .with_context(|| format!("ScreenCast.{method}"))?;
 
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
         loop {
             let reply = response.lock().unwrap().take();
             if let Some((code, results)) = reply {
@@ -161,14 +176,23 @@ impl Portal {
                     _ => bail!("ScreenCast.{method} failed"),
                 };
             }
-            ensure!(Instant::now() < deadline, "ScreenCast.{method} timed out");
+            let waited = start.elapsed();
+            if let Some(timeout) = timeout {
+                ensure!(waited < timeout, "ScreenCast.{method} timed out");
+            }
+            if waited >= NUDGE_AFTER
+                && let Some(nudge) = nudge.take()
+            {
+                println!("{nudge}");
+            }
             self.connection.process(Duration::from_millis(100))?;
         }
     }
 }
 
-/// Asks the desktop for a screen cast and connects to the resulting PipeWire stream.
-pub fn open(pick: Pick) -> Result<Stream> {
+/// Asks the desktop for a screen cast and connects to the resulting PipeWire stream. If
+/// the desktop asks the user, it waits for the answer as `wait` says.
+pub fn open(pick: Pick, wait: Wait) -> Result<Stream> {
     let connection = Connection::new_session().context("connecting to the session bus")?;
     let sender = connection
         .unique_name()
@@ -189,7 +213,8 @@ pub fn open(pick: Pick) -> Result<Stream> {
             );
             (options,)
         },
-        REPLY_TIMEOUT,
+        Some(REPLY_TIMEOUT),
+        None,
     )?;
     let session = results
         .get("session_handle")
@@ -223,7 +248,8 @@ pub fn open(pick: Pick) -> Result<Stream> {
             }
             (session.clone(), options)
         },
-        REPLY_TIMEOUT,
+        Some(REPLY_TIMEOUT),
+        None,
     )?;
 
     match pick {
@@ -234,10 +260,19 @@ pub fn open(pick: Pick) -> Result<Stream> {
         Pick::NewDefault => println!("Choose what to share by default in the desktop's dialog..."),
         Pick::Once => println!("Choose what to share in the desktop's dialog..."),
     }
+    // Said if the desktop asks after all, or the user can't tell anything waits for them.
+    let nudge = (token.is_some() && wait == Wait::Unbounded).then_some(
+        "Choose what to share by default in the desktop's dialog (the saved choice didn't work)...",
+    );
+    let timeout = match wait {
+        Wait::Unbounded => None,
+        Wait::Bounded => Some(PICK_TIMEOUT),
+    };
     let results = portal.request(
         "Start",
         |options| (session.clone(), "", options),
-        PICK_TIMEOUT,
+        timeout,
+        nudge,
     )?;
     if persist == PERSIST_UNTIL_REVOKED
         && let Some(token) = results.get("restore_token").and_then(|v| v.0.as_str())

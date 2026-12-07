@@ -31,6 +31,7 @@ pub(crate) use gl::{DmaBuf, Gpu, Images, Plane};
 use inbox::{BUFFERS, Bell, Frame, Inbox};
 use pipewire as pw;
 use pointer::{Pointer, meta_size};
+use portal::Wait;
 use pw::{properties::properties, spa};
 use spa::{
     buffer::{Data, DataType},
@@ -94,8 +95,8 @@ impl Source {
         self.cast.is_some() && matches!(self.scope, Scope::Everything)
     }
 
-    fn from_portal(pick: Pick) -> Result<Self> {
-        let stream = portal::open(pick)?;
+    fn from_portal(pick: Pick, wait: Wait) -> Result<Self> {
+        let stream = portal::open(pick, wait)?;
         Ok(Self {
             node: stream.node,
             description: stream.description.into(),
@@ -115,8 +116,8 @@ pub struct Capture {
 
 impl Capture {
     /// Starts the screen cast: of the default screen or window, through the desktop's
-    /// portal (which asks the user the first time), or straight from a PipeWire node
-    /// given with `--node`.
+    /// portal (which asks the user the first time, and gets as long as they take to
+    /// answer), or straight from a PipeWire node given with `--node`.
     pub fn new(cfg: &Config) -> Result<Self> {
         let source = match cfg.node() {
             Some(node) => Source {
@@ -127,7 +128,7 @@ impl Capture {
                 scope: scope_of(node, cfg.node_is_window()),
                 cursor_meta: cfg.node_cursor_meta(),
             },
-            None => Source::from_portal(Pick::Default)?,
+            None => Source::from_portal(Pick::Default, Wait::Unbounded)?,
         };
         println!("Sharing {}", source.description);
         let audience = Arc::<Audience>::default();
@@ -257,7 +258,7 @@ impl Switcher {
                 if switcher.picking.swap(true, Ordering::Acquire) {
                     continue;
                 }
-                let source = Source::from_portal(Pick::Default);
+                let source = Source::from_portal(Pick::Default, Wait::Bounded);
                 switcher.picking.store(false, Ordering::Release);
                 match source {
                     std::result::Result::Ok(source) => {
@@ -287,7 +288,7 @@ impl Switcher {
         }
         let switcher = self.clone();
         let spawned = thread::Builder::new().name("pick".into()).spawn(move || {
-            match Source::from_portal(pick) {
+            match Source::from_portal(pick, Wait::Bounded) {
                 std::result::Result::Ok(source) => {
                     let messages = switcher.messages.lock().unwrap();
                     let switch = messages.as_ref().map(|m| m.send(Message::Switch(source)));

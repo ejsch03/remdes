@@ -102,10 +102,11 @@ fn main() -> Result<()> {
         );
         gate = gate.with_watch_password(cfg.watch_password());
     }
-    // Viewers can't connect to a computer that sleeps.
+    let capture = Capture::new(&cfg)?;
+    // Viewers can't connect to a computer that sleeps. Not before something's shared: the
+    // desktop's dialog may wait long for the user.
     #[cfg(target_os = "linux")]
     let _awake = (!cfg.allow_sleep()).then(power::keep_awake).flatten();
-    let capture = Capture::new(&cfg)?;
     let audio = audio::Audio::new(&cfg, &capture);
     #[cfg(target_os = "linux")]
     if cfg.tray() {
