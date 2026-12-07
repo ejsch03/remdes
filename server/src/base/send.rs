@@ -649,7 +649,10 @@ impl Broadcast {
             }
             sender.finish(&self.frame);
             if let Some(took) = took {
-                sender.viewer.took(took);
+                // Until it started going: the viewer's part starts with its first packet.
+                sender
+                    .viewer
+                    .took(took.saturating_sub(ahead.unwrap_or_default()));
             }
         }
 

@@ -198,7 +198,7 @@ impl Viewer {
         more || wishes != Some(report.wishes)
     }
 
-    /// A picture it gets took this long from coming to being sent.
+    /// A picture it gets took this long from coming to starting to go out.
     pub fn took(&self, time: Duration) {
         let took = &mut self.state.lock().unwrap().took;
         took.0 += time;

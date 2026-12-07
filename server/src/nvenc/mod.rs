@@ -46,7 +46,9 @@ const ROOM: u32 = 128;
 const POLL_EVERY: Duration = Duration::from_micros(100);
 
 /// What `NV_ENC_LOCK_BITSTREAM::hwEncodeStatus` says of a frame that's all encoded. The
-/// header doesn't say; NVIDIA's examples on their forum go by it.
+/// header doesn't say; NVIDIA's examples on their forum go by it. On an RTX 3070 (driver
+/// 620) it's 0 until the frame starts, 1 while it's encoded and 2 once it's done; the lock
+/// that sees 2 gets the whole frame, and a lock after that gets nothing.
 const ENCODED: u32 = 2;
 
 /// Frames whose slices weren't seen to be done in time, one after another, or frames
@@ -304,7 +306,8 @@ pub struct Encoder {
     /// Where slices start, which NVENC writes into: it insists on room for one per 16x16
     /// block.
     slice_offsets: Vec<u32>,
-    /// Slices in a frame, as the last frame had: once as many are done, it's all there.
+    /// Slices in a frame, as the last one told: frames aren't handed over early until one
+    /// has.
     slices: u32,
     /// Frames in a row whose slices weren't seen to be done in time, and frames whose
     /// start went out but turned out otherwise (see [`GIVE_UP`]).
@@ -640,41 +643,63 @@ impl Encoder {
         }
         self.check(status, "nvEncEncodePicture")?;
         out.frame().clear();
-        let early = self.polls() && self.hand_over(out, depth)?;
-
-        // Synchronous mode: this blocks until the frame is encoded. However much came
-        // early, the frame is what this says.
-        let mut lock = self.lock_params();
-        let status = unsafe { (self.api.nvEncLockBitstream.unwrap())(self.session, &mut lock) };
-        self.check(status, "nvEncLockBitstream")?;
-
-        // SAFETY: NVENC guarantees the pointer and size until the buffer is unlocked.
-        let data = unsafe {
-            std::slice::from_raw_parts(
-                lock.bitstreamBufferPtr as *const u8,
-                lock.bitstreamSizeInBytes as usize,
-            )
+        let (early, done) = match self.polls() {
+            true => self.hand_over(out, depth)?,
+            false => (false, None),
         };
-        let frame = out.frame();
-        let changed = early && !data.starts_with(frame);
-        frame.clear();
-        frame.extend_from_slice(data);
-        self.qp = lock.frameAvgQP;
-        let keyframe = matches!(
-            lock.pictureType,
-            sys::NV_ENC_PIC_TYPE_IDR | sys::NV_ENC_PIC_TYPE_I
-        );
-        if self.subframe && lock.numSlices > 0 {
-            self.slices = lock.numSlices;
-        }
-
-        let status =
-            unsafe { (self.api.nvEncUnlockBitstream.unwrap())(self.session, self.bitstream) };
-        self.check(status, "nvEncUnlockBitstream")?;
+        let (keyframe, changed) = match done {
+            Some(done) => done,
+            // Synchronous mode: this blocks until the frame is encoded.
+            None => {
+                let mut lock = self.lock_params();
+                let status =
+                    unsafe { (self.api.nvEncLockBitstream.unwrap())(self.session, &mut lock) };
+                self.check(status, "nvEncLockBitstream")?;
+                let done = self.take(&lock, out.frame(), early);
+                let status = unsafe {
+                    (self.api.nvEncUnlockBitstream.unwrap())(self.session, self.bitstream)
+                };
+                self.check(status, "nvEncUnlockBitstream")?;
+                done
+            }
+        };
         if changed {
             self.spoil(out);
         }
         Ok(Some((keyframe, early)))
+    }
+
+    /// Puts the frame `lock` has, all of it encoded, into `frame`, which has what went
+    /// early, if anything did: however much did, the frame is what this says. Returns
+    /// whether it's a keyframe, and whether what went early turned out otherwise.
+    fn take(
+        &mut self,
+        lock: &sys::NV_ENC_LOCK_BITSTREAM,
+        frame: &mut Vec<u8>,
+        early: bool,
+    ) -> (bool, bool) {
+        let data = match lock.bitstreamBufferPtr.is_null() {
+            true => &[][..],
+            // SAFETY: NVENC guarantees the pointer and size until the buffer is unlocked.
+            false => unsafe {
+                std::slice::from_raw_parts(
+                    lock.bitstreamBufferPtr as *const u8,
+                    lock.bitstreamSizeInBytes as usize,
+                )
+            },
+        };
+        let changed = early && !data.starts_with(frame);
+        frame.clear();
+        frame.extend_from_slice(data);
+        self.qp = lock.frameAvgQP;
+        if self.subframe && lock.numSlices > 0 {
+            self.slices = lock.numSlices;
+        }
+        let keyframe = matches!(
+            lock.pictureType,
+            sys::NV_ENC_PIC_TYPE_IDR | sys::NV_ENC_PIC_TYPE_I
+        );
+        (keyframe, changed)
     }
 
     /// What locks the output, with room for where slices start if NVENC reports that.
@@ -696,30 +721,37 @@ impl Encoder {
 
     /// Hands `out` what's done of the frame being encoded, as more is, until all of it
     /// is or that takes too long; it's predicted from `depth` frames before. Returns
-    /// whether `out` got any.
-    fn hand_over(&mut self, out: &mut impl Out, depth: u8) -> Result<bool> {
+    /// whether `out` got any, and what [`Encoder::take`] says of the frame if it got done
+    /// meanwhile: NVENC hands a finished frame over once, so it's not to be locked again.
+    fn hand_over(&mut self, out: &mut impl Out, depth: u8) -> Result<(bool, Option<(bool, bool)>)> {
         let deadline = Instant::now() + self.frame_time() * 2;
         let mut early = false;
         loop {
             let mut lock = self.lock_params();
             lock.set_doNotWait(1);
             let status = unsafe { (self.api.nvEncLockBitstream.unwrap())(self.session, &mut lock) };
-            let mut done = false;
+            let mut done = None;
             match status {
                 sys::NV_ENC_SUCCESS => {
-                    done = lock.hwEncodeStatus == ENCODED || lock.numSlices >= self.slices;
-                    let len = lock.bitstreamSizeInBytes as usize;
-                    let frame = out.frame();
-                    let more = !done
-                        && lock.numSlices > 0
-                        && len > frame.len()
-                        && !lock.bitstreamBufferPtr.is_null();
-                    if more {
-                        // SAFETY: as in `encode_mapped`.
-                        let data = unsafe {
-                            std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, len)
-                        };
-                        frame.extend_from_slice(&data[frame.len()..]);
+                    let mut more = false;
+                    if lock.hwEncodeStatus == ENCODED {
+                        done = Some(self.take(&lock, out.frame(), early));
+                    } else {
+                        // It grows a slice at a time (`numSlices` stays 0 until the end, on
+                        // an RTX 3070 at least).
+                        let len = lock.bitstreamSizeInBytes as usize;
+                        let frame = out.frame();
+                        more = len > frame.len() && !lock.bitstreamBufferPtr.is_null();
+                        if more {
+                            // SAFETY: as in `take`.
+                            let data = unsafe {
+                                std::slice::from_raw_parts(
+                                    lock.bitstreamBufferPtr as *const u8,
+                                    len,
+                                )
+                            };
+                            frame.extend_from_slice(&data[frame.len()..]);
+                        }
                     }
                     let status = unsafe {
                         (self.api.nvEncUnlockBitstream.unwrap())(self.session, self.bitstream)
@@ -738,12 +770,12 @@ impl Encoder {
                         status_name(status)
                     );
                     self.spoiled = GIVE_UP;
-                    return Ok(early);
+                    return Ok((early, None));
                 }
             }
-            if done {
+            if done.is_some() {
                 self.late = 0;
-                return Ok(early);
+                return Ok((early, done));
             }
             if Instant::now() >= deadline {
                 self.late += 1;
@@ -753,7 +785,7 @@ impl Encoder {
                          whole from now on"
                     );
                 }
-                return Ok(early);
+                return Ok((early, None));
             }
             thread::sleep(POLL_EVERY);
         }
