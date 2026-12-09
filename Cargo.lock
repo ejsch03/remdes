@@ -569,7 +569,7 @@ dependencies = [
  "egui_glow",
  "env_logger",
  "ffmpeg-sys-next",
- "glow",
+ "glow 0.18.0",
  "keyring",
  "libc",
  "log",
@@ -932,7 +932,7 @@ checksum = "b9a5431dcfd4e6df7a1fe48c2f00ecb7b82c330eb13ce38f0acc1f00bf53b696"
 dependencies = [
  "bytemuck",
  "egui",
- "glow",
+ "glow 0.17.0",
  "log",
  "profiling",
 ]
@@ -1283,6 +1283,18 @@ name = "glow"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5"
+dependencies = [
+ "js-sys",
+ "slotmap",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "glow"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
 dependencies = [
  "js-sys",
  "slotmap",
@@ -2340,7 +2352,7 @@ dependencies = [
  "clap",
  "common",
  "dbus",
- "glow",
+ "glow 0.18.0",
  "hmac 0.12.1",
  "ksni",
  "libc",
