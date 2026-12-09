@@ -10,7 +10,7 @@ socket2 = "0.6.5"
 # Forward error correction (Reed-Solomon, SIMD-accelerated).
 reed-solomon-simd = "3.1.0"
 # The password-authenticated key exchange, and what's derived from it.
-hkdf = "0.12.4"
+hkdf = "0.13.0"
 sha2 = "0.10.9"
 spake2 = "0.4.0"
 subtle = "2.6.1"
