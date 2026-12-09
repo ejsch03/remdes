@@ -41,4 +41,4 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # What the code windows' `implement` macro generates refers to.
-windows-core = "0.62"
+windows-core = "0.101"
