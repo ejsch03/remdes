@@ -54,42 +54,6 @@ impl Presented {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shares_are_of_what_they_say() {
-        let mut presented = Presented::default();
-        assert!(presented.is_empty());
-        presented.add(Presented {
-            after: Duration::from_millis(6),
-            shown: 2,
-            discarded: 1,
-            zero_copy: 1,
-            vsync: 2,
-        });
-        presented.add(Presented {
-            after: Duration::from_millis(2),
-            shown: 2,
-            discarded: 0,
-            zero_copy: 0,
-            vsync: 1,
-        });
-        assert!(!presented.is_empty());
-        assert!((presented.after_ms() - 2.0).abs() < 1e-9);
-        assert!((presented.discarded_share() - 0.2).abs() < 1e-9);
-        assert!((presented.zero_copy_share() - 0.25).abs() < 1e-9);
-        assert!((presented.vsync_share() - 0.75).abs() < 1e-9);
-        // None shown: nothing to divide by.
-        let none = Presented {
-            discarded: 3,
-            ..Presented::default()
-        };
-        assert_eq!((none.after_ms(), none.discarded_share()), (0.0, 1.0));
-    }
-}
-
 #[cfg(target_os = "linux")]
 pub use wayland::Presentation;
 
@@ -305,5 +269,41 @@ mod wayland {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shares_are_of_what_they_say() {
+        let mut presented = Presented::default();
+        assert!(presented.is_empty());
+        presented.add(Presented {
+            after: Duration::from_millis(6),
+            shown: 2,
+            discarded: 1,
+            zero_copy: 1,
+            vsync: 2,
+        });
+        presented.add(Presented {
+            after: Duration::from_millis(2),
+            shown: 2,
+            discarded: 0,
+            zero_copy: 0,
+            vsync: 1,
+        });
+        assert!(!presented.is_empty());
+        assert!((presented.after_ms() - 2.0).abs() < 1e-9);
+        assert!((presented.discarded_share() - 0.2).abs() < 1e-9);
+        assert!((presented.zero_copy_share() - 0.25).abs() < 1e-9);
+        assert!((presented.vsync_share() - 0.75).abs() < 1e-9);
+        // None shown: nothing to divide by.
+        let none = Presented {
+            discarded: 3,
+            ..Presented::default()
+        };
+        assert_eq!((none.after_ms(), none.discarded_share()), (0.0, 1.0));
     }
 }

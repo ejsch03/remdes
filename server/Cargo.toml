@@ -20,7 +20,7 @@ pipewire = { version = "0.10.1", features = ["v1_0_0"] }
 glow = "0.17.0"
 libc = "0.2"
 # The tray icon (StatusNotifierItem over D-Bus).
-ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2.0.1"

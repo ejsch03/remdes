@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = { workspace = true }
 bytemuck = { workspace = true }
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 # Forward error correction (Reed-Solomon, SIMD-accelerated).
 reed-solomon-simd = "3.1.0"
 # The password-authenticated key exchange, and what's derived from it.

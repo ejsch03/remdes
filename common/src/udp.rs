@@ -188,12 +188,15 @@ mod tests {
     fn takes_ipv4_and_ipv6_alike() {
         let both = Udp::bind_any(ANY_PORT).unwrap();
         let port = both.local_addr().unwrap().port();
-        let mut locals = vec!["127.0.0.1:0"];
-        if both.reaches("[::1]:1".parse().unwrap()) {
-            locals.push("[::1]:0");
+        let mut ones = vec![Udp::bind("127.0.0.1:0".parse().unwrap()).unwrap()];
+        // With IPv6 turned off (some VPNs do that), IPv6 sockets still open, but there's
+        // no ::1 to bind.
+        if both.reaches("[::1]:1".parse().unwrap())
+            && let Ok(one) = Udp::bind("[::1]:0".parse().unwrap())
+        {
+            ones.push(one);
         }
-        for local in locals {
-            let one = Udp::bind(local.parse().unwrap()).unwrap();
+        for one in ones {
             let addr = one.local_addr().unwrap();
             one.send_to(b"hello", (addr.ip(), port).into()).unwrap();
             assert_eq!(receive(&both), (b"hello".to_vec(), addr));
