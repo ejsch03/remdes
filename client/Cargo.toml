@@ -12,7 +12,7 @@ common = { path = "../common" }
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui_glow = "0.38.0"
 env_logger = { workspace = true }
-glow = "0.17.0"
+glow = "0.18.0"
 # Saved passwords, and logins a one-time code let in: in the system's keyring (Secret
 # Service on Linux, Credential Manager on Windows), never in a file of the viewer's own.
 keyring = "4.2"
